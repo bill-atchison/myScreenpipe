@@ -8,8 +8,8 @@
 //! Privacy: snippet text never leaves the machine. The only destination is
 //! Ollama on a loopback IP (`OLLAMA_URL`); `OllamaClient::new` refuses any
 //! other host and any model whose name says "cloud", and the client ignores
-//! proxy settings and follows no redirects. Before each pass `/api/show` must
-//! confirm the model runs locally: Ollama marks a model it proxies to
+//! proxy settings and follows no redirects. Right before each snippet is sent
+//! `/api/show` must confirm the model runs locally: Ollama marks a model it proxies to
 //! ollama.com (a `*-cloud` model or an alias built `FROM` one) with
 //! `remote_host` / `remote_model`, and an error or unreadable reply counts
 //! as remote too. Model output that looks like a secret is never written.
@@ -19,10 +19,12 @@
 //! (Ollama's CPU is not ours) and the worker then rests at least as long as
 //! the call took.
 //!
-//! When Ollama is not running, the model is not pulled or not local, or a
-//! reply is empty, the snippets stay unenriched and enrichment backs off
+//! When Ollama is not running, times out, fails (5xx), or the model is not
+//! pulled or not local, the snippets stay unenriched and enrichment backs off
 //! (2^n minutes after n failures in a row, at most an hour); each distinct
-//! cause is logged once per process.
+//! cause is logged once per process. When only one snippet's request fails
+//! (an empty reply, another 4xx), the pass goes on; after `MAX_TRIES` such
+//! failures that snippet gets the fallback so it cannot stall the queue.
 
 use crate::snippet_worker::contains_secret;
 use anyhow::{bail, Result};
@@ -31,7 +33,7 @@ use screenpipe_db::{DatabaseManager, Snippet, SnippetFilter, SnippetUpdate};
 use screenpipe_resource::ResourceGovernor;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -49,6 +51,10 @@ const MAX_TAG_CHARS: usize = 40;
 const MAX_CAUSE_CHARS: usize = 200;
 const MIN_REST: Duration = Duration::from_millis(50);
 const MAX_BACKOFF: Duration = Duration::from_secs(60 * 60);
+/// A snippet whose own request fails this often gets the fallback.
+const MAX_TRIES: u32 = 3;
+const MAX_TRACKED_TRIES: usize = 1_000;
+const MAX_SEEN_CAUSES: usize = 64;
 
 const SYSTEM: &str = "You label code snippets a developer copied. Reply with JSON only: \
 {\"title\": string, \"description\": string, \"tags\": [string]}. \
@@ -119,8 +125,10 @@ impl OllamaClient {
         })
     }
 
-    /// A successful JSON object reply, or `Err(cause)`.
-    async fn post(&self, url: &reqwest::Url, body: &Value) -> Result<Value, String> {
+    /// A successful JSON object reply. Connection errors, timeouts, 5xx and
+    /// 404 (model not pulled) are `Unavailable`; another 4xx or an odd 2xx
+    /// reply is about this request (`Content`).
+    async fn post(&self, url: &reqwest::Url, body: &Value) -> Result<Value, AskError> {
         let response = self
             .client
             .post(url.clone())
@@ -128,38 +136,51 @@ impl OllamaClient {
             .send()
             .await
             .map_err(|e| {
-                if e.is_connect() {
+                AskError::Unavailable(if e.is_connect() {
                     format!("Ollama is not running at {OLLAMA_URL}")
                 } else if e.is_timeout() {
                     "Ollama timed out".to_string()
                 } else {
                     format!("Ollama request failed: {e}")
-                }
+                })
             })?;
         let status = response.status();
-        let reply: Value = response
-            .json()
+        let text = response
+            .text()
             .await
-            .map_err(|e| format!("Ollama sent an unreadable reply ({status}): {e}"))?;
+            .map_err(|e| AskError::Unavailable(format!("Ollama reply cut off ({status}): {e}")))?;
+        let reply: Option<Value> = serde_json::from_str(&text).ok();
         if !status.is_success() {
-            // 404 with "model ... not found" when the model is not pulled.
-            let error = reply["error"].as_str().unwrap_or("");
-            return Err(format!(
+            let error = reply
+                .as_ref()
+                .and_then(|r| r["error"].as_str())
+                .unwrap_or("");
+            let cause = format!(
                 "Ollama {status} for model {}: {error} (is it pulled? ollama pull {})",
                 self.model, self.model
-            ));
+            );
+            return Err(
+                if status.is_client_error() && status != reqwest::StatusCode::NOT_FOUND {
+                    AskError::Content(cause)
+                } else {
+                    AskError::Unavailable(cause)
+                },
+            );
         }
-        if !reply.is_object() {
-            return Err(format!("Ollama sent an unexpected reply ({status})"));
+        match reply {
+            Some(reply) if reply.is_object() => Ok(reply),
+            _ => Err(AskError::Content(format!(
+                "Ollama sent an unexpected reply ({status})"
+            ))),
         }
-        Ok(reply)
     }
 
     /// `Ok` only when Ollama confirms the model runs on this machine.
     pub async fn check_local(&self) -> Result<(), String> {
         let show = self
             .post(&self.show_url, &json!({"model": self.model}))
-            .await?;
+            .await
+            .map_err(AskError::cause)?;
         match remote_marker(&show) {
             Some(marker) => Err(format!(
                 "model {} is an Ollama cloud model ({marker}); snippets stay on this machine",
@@ -169,16 +190,32 @@ impl OllamaClient {
         }
     }
 
-    /// The model's reply text, or `Err(cause)` when Ollama cannot answer.
-    pub async fn chat(&self, mut body: Value) -> Result<String, String> {
+    /// The model's reply text.
+    pub async fn chat(&self, mut body: Value) -> Result<String, AskError> {
         body["model"] = json!(self.model);
         let reply = self.post(&self.chat_url, &body).await?;
         match reply["message"]["content"].as_str() {
             Some(content) if !content.trim().is_empty() => Ok(content.to_string()),
-            _ => Err(format!(
+            _ => Err(AskError::Content(format!(
                 "Ollama sent an empty reply for model {}",
                 self.model
-            )),
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskError {
+    /// Ollama cannot be used right now: stop the pass and back off.
+    Unavailable(String),
+    /// This snippet's request failed: retry it, then give up on it.
+    Content(String),
+}
+
+impl AskError {
+    fn cause(self) -> String {
+        match self {
+            AskError::Unavailable(cause) | AskError::Content(cause) => cause,
         }
     }
 }
@@ -265,12 +302,21 @@ pub fn validate(reply: &str, language: Option<&str>) -> Option<SnippetUpdate> {
     })
 }
 
+/// `true` when `cause` is new. Bounded: causes carry model names and status
+/// text, so the set is cleared at `MAX_SEEN_CAUSES`.
+fn remember(seen: &mut HashSet<String>, cause: &str) -> bool {
+    if seen.len() >= MAX_SEEN_CAUSES && !seen.contains(cause) {
+        seen.clear();
+    }
+    seen.insert(cause.to_string())
+}
+
 /// `true` the first time this process sees `cause`.
 fn warn_once(cause: &str) -> bool {
     static SEEN: Lazy<Mutex<HashSet<String>>> = Lazy::new(Default::default);
     let first = SEEN
         .lock()
-        .map(|mut seen| seen.insert(cause.to_string()))
+        .map(|mut seen| remember(&mut seen, cause))
         .unwrap_or(true);
     if first {
         warn!("snippets: not enriching snippets: {cause}; will retry");
@@ -278,11 +324,13 @@ fn warn_once(cause: &str) -> bool {
     first
 }
 
-/// Consecutive Ollama failures and when to try again.
+/// Consecutive Ollama failures and when to try again, and the failed tries
+/// of each snippet whose own request keeps failing.
 #[derive(Debug, Default)]
 pub struct Backoff {
     failures: u32,
     until: Option<Instant>,
+    tries: HashMap<i64, u32>,
 }
 
 /// 2^n minutes after n failures in a row, at most an hour.
@@ -294,6 +342,12 @@ impl Backoff {
     fn failed(&mut self, now: Instant) {
         self.failures += 1;
         self.until = Some(now + backoff_delay(self.failures));
+    }
+
+    /// Ollama answered: availability is fine again.
+    fn answered(&mut self) {
+        self.failures = 0;
+        self.until = None;
     }
 }
 
@@ -308,8 +362,9 @@ pub struct EnrichStats {
     pub backing_off: bool,
 }
 
-/// Enrich up to `MAX_PER_PASS` unenriched snippets. `check` must confirm the
-/// model is local (`OllamaClient::check_local`) and `ask` is the chat call
+/// Enrich up to `MAX_PER_PASS` unenriched snippets. Before each snippet is
+/// sent, `check` must confirm the model is local
+/// (`OllamaClient::check_local`); `ask` is the chat call
 /// (`OllamaClient::chat`). The database is not held across either.
 pub async fn pass<C, CF, A, AF>(
     db: &DatabaseManager,
@@ -319,10 +374,10 @@ pub async fn pass<C, CF, A, AF>(
     ask: A,
 ) -> Result<EnrichStats>
 where
-    C: FnOnce() -> CF,
+    C: Fn() -> CF,
     CF: Future<Output = Result<(), String>>,
     A: Fn(Value) -> AF,
-    AF: Future<Output = Result<String, String>>,
+    AF: Future<Output = Result<String, AskError>>,
 {
     let mut stats = EnrichStats::default();
     if backoff.until.is_some_and(|until| Instant::now() < until) {
@@ -345,31 +400,56 @@ where
         backoff.failed(Instant::now());
         stats.unavailable = Some(cause);
     }
-    if let Err(cause) = check().await {
-        unavailable(&mut stats, backoff, cause);
-        return Ok(stats);
+    // ponytail: tries of snippets deleted meanwhile linger; cleared wholesale.
+    if backoff.tries.len() > MAX_TRACKED_TRIES {
+        backoff.tries.clear();
     }
     for snippet in snippets {
         // Wait for the lane and for any suspension, then let go: Ollama's
         // CPU is another process's, and other background work may run.
         drop(governor.acquire_background_cpu().await);
+        // Checked right before each send: the model can change meanwhile.
+        if let Err(cause) = check().await {
+            unavailable(&mut stats, backoff, cause);
+            break;
+        }
         let started = Instant::now();
-        let reply = match ask(request(&snippet)).await {
-            Ok(reply) => reply,
-            Err(cause) => {
+        let result = ask(request(&snippet)).await;
+        let elapsed = started.elapsed();
+        let language = snippet.language.as_deref();
+        let update = match result {
+            Err(AskError::Unavailable(cause)) => {
                 unavailable(&mut stats, backoff, cause);
                 break;
             }
+            Ok(reply) => {
+                backoff.answered();
+                backoff.tries.remove(&snippet.id);
+                Some(validate(&reply, language).unwrap_or_else(|| {
+                    stats.fallback += 1;
+                    fallback(language)
+                }))
+            }
+            Err(AskError::Content(cause)) => {
+                // Only this snippet's request failed: the rest go on.
+                backoff.answered();
+                let tries = backoff.tries.entry(snippet.id).or_default();
+                *tries += 1;
+                let tries = *tries;
+                debug!(id = snippet.id, tries, "snippets: enrich failed: {cause}");
+                if tries >= MAX_TRIES {
+                    backoff.tries.remove(&snippet.id);
+                    stats.fallback += 1;
+                    Some(fallback(language))
+                } else {
+                    None
+                }
+            }
         };
-        let elapsed = started.elapsed();
-        *backoff = Backoff::default();
-        let language = snippet.language.as_deref();
-        let update = validate(&reply, language).unwrap_or_else(|| {
-            stats.fallback += 1;
-            fallback(language)
-        });
-        if db.update_snippet(snippet.id, &update).await?.is_some() {
-            stats.enriched += 1;
+        if let Some(update) = update {
+            if db.update_snippet(snippet.id, &update).await?.is_some() {
+                stats.enriched += 1;
+            }
         }
         // Rest at least as long as the call took: about half the time busy.
         tokio::time::sleep(elapsed.max(MIN_REST)).await;
@@ -402,7 +482,7 @@ mod tests {
         panic!("checked while backing off")
     }
 
-    async fn never_asked(_: Value) -> Result<String, String> {
+    async fn never_asked(_: Value) -> Result<String, AskError> {
         panic!("asked a model not confirmed local")
     }
 
@@ -558,7 +638,7 @@ mod tests {
         let stats = pass(&db, &governor(), &mut backoff, local, |_| {
             calls.fetch_add(1, Ordering::SeqCst);
             let long = long.clone();
-            async move { Err(long) }
+            async move { Err(AskError::Unavailable(long)) }
         })
         .await
         .unwrap();
@@ -619,6 +699,111 @@ mod tests {
         assert!(all(&db).await[0].enriched_at.is_none());
     }
 
+    /// The model turns remote after the first snippet: the check runs right
+    /// before each send, so the second snippet is never sent.
+    #[tokio::test]
+    async fn a_model_that_turns_remote_mid_pass_gets_no_more_snippets() {
+        let db = db_with(&["let a = b();", "fn c() {}"]).await;
+        let checks = AtomicU32::new(0);
+        let sent = Mutex::new(Vec::new());
+        let ok = r#"{"title":"Call b","description":"d","tags":["rust","calls"]}"#;
+        let mut backoff = Backoff::default();
+        let stats = pass(
+            &db,
+            &governor(),
+            &mut backoff,
+            || {
+                let n = checks.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Ok(())
+                    } else {
+                        Err("model m is an Ollama cloud model (remote_host)".to_string())
+                    }
+                }
+            },
+            |body: Value| {
+                sent.lock()
+                    .unwrap()
+                    .push(body["messages"][1]["content"].as_str().unwrap().to_string());
+                async move { Ok(ok.to_string()) }
+            },
+        )
+        .await
+        .unwrap();
+        let sent = sent.into_inner().unwrap();
+        assert_eq!(sent.len(), 1, "only the snippet checked local is sent");
+        assert!(sent[0].contains("fn c() {}"), "newest first");
+        assert_eq!(stats.enriched, 1);
+        assert!(stats.unavailable.unwrap().contains("cloud"));
+        assert_eq!(backoff.failures, 1);
+        let older = all(&db)
+            .await
+            .into_iter()
+            .find(|s| s.content == "let a = b();");
+        assert!(older.unwrap().enriched_at.is_none());
+    }
+
+    /// A snippet whose own request keeps failing does not hold up older ones,
+    /// does not back off, and gets the fallback after `MAX_TRIES` passes.
+    #[tokio::test]
+    async fn a_bad_snippet_does_not_stall_the_queue_and_falls_back_after_three_tries() {
+        let db = db_with(&["let a = b();", "fn bad() {}"]).await;
+        let ok = r#"{"title":"Call b","description":"d","tags":["rust","calls"]}"#;
+        let ask = |body: Value| {
+            let bad = body["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("fn bad()");
+            async move {
+                if bad {
+                    Err(AskError::Content("Ollama sent an empty reply".to_string()))
+                } else {
+                    Ok(ok.to_string())
+                }
+            }
+        };
+        let mut backoff = Backoff::default();
+        let find = |snippets: Vec<Snippet>, content: &str| {
+            snippets.into_iter().find(|s| s.content == content).unwrap()
+        };
+        let bad_id = find(all(&db).await, "fn bad() {}").id;
+        for try_no in 1..MAX_TRIES {
+            let stats = pass(&db, &governor(), &mut backoff, local, ask)
+                .await
+                .unwrap();
+            assert_eq!(stats.unavailable, None);
+            assert!(find(all(&db).await, "fn bad() {}").enriched_at.is_none());
+            assert_eq!(backoff.tries.get(&bad_id), Some(&try_no));
+            assert_eq!((backoff.failures, backoff.until), (0, None), "no backoff");
+        }
+        let older = find(all(&db).await, "let a = b();");
+        assert_eq!(older.title.as_deref(), Some("Call b"), "not held up");
+        let stats = pass(&db, &governor(), &mut backoff, local, ask)
+            .await
+            .unwrap();
+        assert_eq!((stats.enriched, stats.fallback), (1, 1));
+        let bad = find(all(&db).await, "fn bad() {}");
+        assert_eq!(bad.title.as_deref(), Some("Snippet"));
+        assert_eq!(bad.tags, ["rust"]);
+        assert!(backoff.tries.is_empty());
+    }
+
+    #[test]
+    fn remembered_causes_are_capped() {
+        let mut seen = HashSet::new();
+        assert!(remember(&mut seen, "a"));
+        assert!(!remember(&mut seen, "a"));
+        for i in 1..MAX_SEEN_CAUSES {
+            remember(&mut seen, &i.to_string());
+        }
+        assert_eq!(seen.len(), MAX_SEEN_CAUSES);
+        assert!(!remember(&mut seen, "a"), "a known cause does not clear");
+        assert!(remember(&mut seen, "new"));
+        assert_eq!(seen.len(), 1, "cleared at the cap");
+        assert!(remember(&mut seen, "a"), "forgotten, so logged again");
+    }
+
     #[test]
     fn refuses_non_loopback_urls_and_empty_or_cloud_models() {
         for ok in [OLLAMA_URL, "http://127.0.0.2:11434", "http://[::1]:11434"] {
@@ -640,45 +825,61 @@ mod tests {
         }
     }
 
-    /// The real client against a local fake Ollama: the reply, an empty
-    /// reply, a missing model, and nothing listening.
+    /// The real client against a local fake Ollama. Availability failures
+    /// (missing model, 5xx, nothing listening) are told apart from failures
+    /// of one request (empty reply, another 4xx).
     #[tokio::test]
-    async fn client_reads_replies_and_reports_unavailable_causes() {
+    async fn client_reads_replies_and_classifies_failures() {
         use wiremock::matchers::{body_partial_json, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/chat"))
-            .and(body_partial_json(json!({"model": "qwen2.5-coder:14b"})))
-            .respond_with(
+        for (model, reply) in [
+            (
+                "qwen2.5-coder:14b",
                 ResponseTemplate::new(200).set_body_json(json!({"message": {"content": "{}"}})),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/chat"))
-            .and(body_partial_json(json!({"model": "empty"})))
-            .respond_with(
+            ),
+            (
+                "empty",
                 ResponseTemplate::new(200).set_body_json(json!({"message": {"content": ""}})),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/chat"))
-            .respond_with(
+            ),
+            (
+                "missing",
                 ResponseTemplate::new(404)
                     .set_body_json(json!({"error": "model 'missing' not found"})),
-            )
-            .mount(&server)
-            .await;
-        let client = OllamaClient::new(&server.uri(), "qwen2.5-coder:14b").unwrap();
-        assert_eq!(client.chat(json!({})).await.unwrap(), "{}");
-        let empty = OllamaClient::new(&server.uri(), "empty").unwrap();
-        let cause = empty.chat(json!({})).await.unwrap_err();
-        assert!(cause.contains("empty reply"), "{cause}");
-        let missing = OllamaClient::new(&server.uri(), "missing").unwrap();
-        let cause = missing.chat(json!({})).await.unwrap_err();
-        assert!(cause.contains("not found"), "{cause}");
+            ),
+            (
+                "toolong",
+                ResponseTemplate::new(400).set_body_json(json!({"error": "input too long"})),
+            ),
+            (
+                "broken",
+                ResponseTemplate::new(500).set_body_json(json!({"error": "runner crashed"})),
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/api/chat"))
+                .and(body_partial_json(json!({"model": model})))
+                .respond_with(reply)
+                .mount(&server)
+                .await;
+        }
+        let chat = |model: &str| {
+            let client = OllamaClient::new(&server.uri(), model).unwrap();
+            async move { client.chat(json!({})).await }
+        };
+        assert_eq!(chat("qwen2.5-coder:14b").await.unwrap(), "{}");
+        let content = |e: AskError| match e {
+            AskError::Content(cause) => cause,
+            other => panic!("expected a content failure, got {other:?}"),
+        };
+        let unavailable = |e: AskError| match e {
+            AskError::Unavailable(cause) => cause,
+            other => panic!("expected unavailable, got {other:?}"),
+        };
+        assert!(content(chat("empty").await.unwrap_err()).contains("empty reply"));
+        assert!(content(chat("toolong").await.unwrap_err()).contains("too long"));
+        assert!(unavailable(chat("missing").await.unwrap_err()).contains("not found"));
+        assert!(unavailable(chat("broken").await.unwrap_err()).contains("500"));
         // A port nothing listens on (wiremock keeps dropped servers pooled).
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -686,7 +887,7 @@ mod tests {
             .unwrap()
             .port();
         let closed = OllamaClient::new(&format!("http://127.0.0.1:{port}"), "m").unwrap();
-        let cause = closed.chat(json!({})).await.unwrap_err();
+        let cause = unavailable(closed.chat(json!({})).await.unwrap_err());
         assert!(cause.contains("not running"), "{cause}");
     }
 

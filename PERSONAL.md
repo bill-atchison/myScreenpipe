@@ -359,7 +359,15 @@ address that is not a loopback IP, ignores proxy settings and follows no
 redirects. No pipe is involved. Ollama cloud models are refused: a model whose
 name contains "cloud", or that `/api/show` marks with `remote_host` /
 `remote_model` (a `*-cloud` model or an alias built from one), is never asked,
-and neither is one `/api/show` cannot confirm.
+and neither is one `/api/show` cannot confirm. The check runs right before each
+snippet is sent.
+
+Caveat: whatever listens on `127.0.0.1:11434` gets the snippets. A port forward
+there (an SSH `-L 11434:...` tunnel, a WSL or VM forward) sends them to the
+forwarded machine, so don't forward that port while snippet capture is on.
+
+A snippet whose own request keeps failing (an empty reply, a 4xx other than a
+missing model) gets the fallback after 3 tries instead of holding up the rest.
 
 Set up once: install Ollama, then `ollama pull qwen2.5-coder:14b`. To use another
 local model there is no Settings UI; set it one of these ways (restart the
@@ -372,8 +380,8 @@ engine afterwards):
   or `SCREENPIPE_SNIPPET_AI_MODEL=llama3.2:3b`. Either wins over the saved
   value.
 
-While Ollama is not running, the model is not pulled or not local, or a reply is
-empty, snippets stay untitled and enrichment waits 2, 4, 8 ... minutes (at most
+While Ollama is not running, times out or fails (5xx), or the model is not
+pulled or not local, snippets stay untitled and enrichment waits 2, 4, 8 ... minutes (at most
 an hour) before trying again; the log says why once per cause. Model output
 that is not valid JSON or looks like a secret is replaced by the title "Snippet"
 and the language as the only tag.
