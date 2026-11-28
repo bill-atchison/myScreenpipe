@@ -38,8 +38,8 @@ one variable changes the following:
 
 Every pipe, built-in or yours, runs only on:
 
-- **Codex**: an ACP preset whose agent is `codex` or `codex-acp`, not routed
-  through Screenpipe Cloud; or
+- **Codex**: an ACP preset whose agent is `codex-acp` with no custom command,
+  args or environment variables, not routed through Screenpipe Cloud; or
 - **Codex through your ChatGPT sign-in**: an `openai-chatgpt` preset whose URL
   is empty or an https URL on `api.openai.com` or `chatgpt.com`; or
 - **a local model**: an Ollama or custom preset whose URL host is `127.0.0.1`,
@@ -52,6 +52,12 @@ allowed preset is left, the run fails with an error that says why; nothing is
 sent. This applies to every build of this fork, flagged or not, and has no
 setting to turn it off. Code: `pipe_target_refusal` in
 `crates/screenpipe-core/src/pipes/mod.rs`.
+
+Workflow-task pipes run on the Workflows AI choice, which is checked the same
+way. A pipe's token is refused on the local routes that forward to Screenpipe
+Cloud or a chat preset (`PIPE_CLOUD_ROUTES` in
+`crates/screenpipe-engine/src/pipe_permissions_middleware.rs`), and Pi gets the
+cloud sign-in token only for a Screenpipe Cloud run.
 
 The app chat and other non-pipe AI features are not covered by this rule.
 
@@ -394,6 +400,9 @@ Keep this list complete so upstream merges stay easy to review.
 | `crates/screenpipe-config/src/recording.rs` | `enable_semantic_search` setting (`enableSemanticSearch`, default off) and test |
 | `crates/screenpipe-db/src/db/mod.rs` | `mod embeddings;` and its re-exports |
 | `crates/screenpipe-core/src/pipes/mod.rs` | `pipe_target_refusal` guard on every pipe run; manual background runs walk the fallback chain; scheduler resolution returns a `Result`; tests |
+| `crates/screenpipe-core/src/agents/pi.rs` | check the Workflows AI swap with the pipes rule; cloud JWT only for Screenpipe Cloud runs; `openai-chatgpt` baseUrl always chatgpt.com; tests |
+| `crates/screenpipe-core/src/workflows/model_choice.rs` | `pipe_task_provider` and test |
+| `crates/screenpipe-engine/src/pipe_permissions_middleware.rs` | refuse pipe tokens on cloud-forwarding routes; test |
 | `crates/screenpipe-db/src/lib.rs` | re-export the embedding types and `EMBEDDING_DIMS` |
 | `apps/screenpipe-app-tauri/src-tauri/src/server_core.rs` | spawn the embedding worker when enabled (+6 lines) |
 | `apps/screenpipe-app-tauri/components/settings/recording-settings.tsx` | Semantic search switch, search index entry, restart-required entry (+23 lines) |

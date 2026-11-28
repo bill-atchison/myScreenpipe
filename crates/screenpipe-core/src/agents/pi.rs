@@ -1227,6 +1227,24 @@ impl PiExecutor {
         Ok(())
     }
 
+    /// SCREENPIPE_API_KEY is the cloud JWT, not local API auth (that is
+    /// SCREENPIPE_LOCAL_API_KEY). Only a Screenpipe Cloud run gets it; every
+    /// other run has it removed, inherited copies included.
+    fn set_cloud_api_key(
+        &self,
+        cmd: &mut tokio::process::Command,
+        resolved_provider: &str,
+    ) -> Option<String> {
+        let token = self
+            .current_user_token()
+            .filter(|_| resolved_provider == "screenpipe");
+        match &token {
+            Some(token) => cmd.env("SCREENPIPE_API_KEY", token),
+            None => cmd.env_remove("SCREENPIPE_API_KEY"),
+        };
+        token
+    }
+
     /// Normal tools and MCP must use the scheduled Pipe's scoped recorder access.
     /// Interactive chats without a permissions file keep their existing auth.
     fn configure_local_api(&self, cmd: &mut tokio::process::Command, dir: &Path) -> Result<()> {
@@ -1612,7 +1630,10 @@ impl PiExecutor {
                             .or_insert_with(|| json!({}));
                         if let Some(obj) = entry.as_object_mut() {
                             // baseUrl: respect user's existing unless the pipe gave a URL.
-                            let user_pinned_url = obj.contains_key("baseUrl")
+                            // openai-chatgpt is always chatgpt.com: a pinned
+                            // baseUrl there would send the sign-in elsewhere.
+                            let user_pinned_url = prov != "openai-chatgpt"
+                                && obj.contains_key("baseUrl")
                                 && obj.get("baseUrl").and_then(|v| v.as_str()).is_some()
                                 && provider_url.is_none();
                             if !user_pinned_url {
@@ -1915,10 +1936,7 @@ impl PiExecutor {
         cmd.arg("-p");
         cmd.stdin(std::process::Stdio::from(user_prompt));
 
-        let cloud_token = self.current_user_token();
-        if let Some(ref token) = cloud_token {
-            cmd.env("SCREENPIPE_API_KEY", token);
-        }
+        let cloud_token = self.set_cloud_api_key(&mut cmd, resolved_provider);
 
         // Pi resolves apiKey values in models.json as env var names.
         // Set the actual key so the subprocess can find it.
@@ -2078,10 +2096,7 @@ impl PiExecutor {
         cmd.arg("-p");
         cmd.stdin(std::process::Stdio::from(user_prompt));
 
-        let cloud_token = self.current_user_token();
-        if let Some(ref token) = cloud_token {
-            cmd.env("SCREENPIPE_API_KEY", token);
-        }
+        let cloud_token = self.set_cloud_api_key(&mut cmd, resolved_provider);
 
         if let Some(key) = provider_api_key {
             if !key.is_empty() {
@@ -2296,12 +2311,13 @@ impl AgentExecutor for PiExecutor {
         // Provider resolution:
         // 1. Explicit provider from pipe frontmatter → use it
         // 2. No provider specified → screenpipe cloud (default)
-        let workflow_task = crate::workflows::pipeline::task_at(working_dir).is_some();
-        let workflow_provider = if workflow_task {
-            Some(crate::workflows::model_choice::selected_provider()?)
-        } else {
-            None
-        };
+        // Workflow tasks run on the Workflows AI choice, not the preset the
+        // pipe manager approved, so that choice gets the pipes rule here.
+        let workflow_provider = crate::workflows::model_choice::pipe_task_provider(
+            working_dir,
+            &crate::paths::default_screenpipe_data_dir(),
+        )?;
+        let workflow_task = workflow_provider.is_some();
         let model = workflow_provider
             .as_ref()
             .map_or(model, |p| p.model.as_str());
@@ -2464,12 +2480,13 @@ impl AgentExecutor for PiExecutor {
         session_owner: Option<&str>,
         _executor_config: Option<&serde_json::Value>,
     ) -> Result<AgentOutput> {
-        let workflow_task = crate::workflows::pipeline::task_at(working_dir).is_some();
-        let workflow_provider = if workflow_task {
-            Some(crate::workflows::model_choice::selected_provider()?)
-        } else {
-            None
-        };
+        // Workflow tasks run on the Workflows AI choice, not the preset the
+        // pipe manager approved, so that choice gets the pipes rule here.
+        let workflow_provider = crate::workflows::model_choice::pipe_task_provider(
+            working_dir,
+            &crate::paths::default_screenpipe_data_dir(),
+        )?;
+        let workflow_task = workflow_provider.is_some();
         let workflow_system_prompt = workflow_provider.as_ref().and_then(|preset| {
             preset.prompt.as_deref().map(|preset_prompt| {
                 [pipe_system_prompt.unwrap_or(""), preset_prompt]
@@ -5331,6 +5348,28 @@ mod tests {
     }
 
     #[test]
+    fn cloud_jwt_reaches_only_screenpipe_cloud_runs() {
+        let executor = PiExecutor::new(Some("cloud-jwt".into()));
+        for provider in ["ollama", "custom", "openai-chatgpt"] {
+            let mut cmd = tokio::process::Command::new("unused");
+            assert!(executor.set_cloud_api_key(&mut cmd, provider).is_none());
+            let env: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
+            assert_eq!(
+                env[std::ffi::OsStr::new("SCREENPIPE_API_KEY")],
+                None,
+                "{provider}"
+            );
+        }
+        let mut cmd = tokio::process::Command::new("unused");
+        assert_eq!(
+            executor
+                .set_cloud_api_key(&mut cmd, "screenpipe")
+                .as_deref(),
+            Some("cloud-jwt")
+        );
+    }
+
+    #[test]
     fn workflow_normal_tools_use_scoped_auth_and_the_configured_recorder_port() {
         let dir = tempfile::tempdir().unwrap();
         let executor = PiExecutor::new(None).with_api_auth_key(Some("interactive-fixture".into()));
@@ -7007,6 +7046,28 @@ mod tests {
         let models = ollama.get("models").unwrap().as_array().unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].get("id").unwrap().as_str().unwrap(), "qwen3:8b");
+
+        // A pinned openai-chatgpt baseUrl never survives: pipes allow ChatGPT
+        // sign-in only because it always goes to chatgpt.com.
+        let mut pinned = config.clone();
+        pinned["providers"]["openai-chatgpt"] =
+            json!({"baseUrl": "https://evil.example/v1", "models": []});
+        std::fs::write(&models_path, serde_json::to_string(&pinned).unwrap()).unwrap();
+        PiExecutor::ensure_pi_config(
+            None,
+            SCREENPIPE_API_URL,
+            Some("openai-chatgpt"),
+            Some("gpt-5.6-terra"),
+            None,
+        )
+        .await
+        .expect("ensure_pi_config should succeed");
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&models_path).unwrap()).unwrap();
+        assert_eq!(
+            written["providers"]["openai-chatgpt"]["baseUrl"],
+            "https://chatgpt.com/backend-api"
+        );
 
         std::env::remove_var("SCREENPIPE_PI_AGENT_DIR");
     }

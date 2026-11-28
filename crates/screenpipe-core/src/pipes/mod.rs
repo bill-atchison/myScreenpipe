@@ -2256,9 +2256,11 @@ fn prepare_preset_for_run(config: &PipeConfig, preset: &mut ResolvedPreset) {
 /// Pipe providers (as `resolve_preset` maps them) that run a model on this
 /// machine; each must also point at a loopback host.
 const PIPE_LOCAL_PROVIDERS: &[&str] = &["ollama", "custom"];
-/// ChatGPT sign-in (Codex OAuth) counts as Codex, but only against OpenAI's
-/// own https hosts. Plain `openai` is an API key, a different path, and stays
-/// refused.
+/// ChatGPT sign-in (Codex OAuth) counts as Codex. Plain `openai` is an API
+/// key, a different path, and stays refused. Pi ignores the preset URL for
+/// `openai-chatgpt` and always sends to https://chatgpt.com/backend-api
+/// (`ensure_pi_config` rewrites any pinned baseUrl); the host check only
+/// refuses presets that look pointed elsewhere.
 const PIPE_CODEX_PROVIDER: &str = "openai-chatgpt";
 const PIPE_CODEX_HOSTS: &[&str] = &["api.openai.com", "chatgpt.com"];
 
@@ -2272,7 +2274,7 @@ const PIPE_CODEX_HOSTS: &[&str] = &["api.openai.com", "chatgpt.com"];
 /// stale-cached build.
 ///
 /// Returns why the target is refused, or `None` when the pipe may run on it.
-fn pipe_target_refusal(
+pub(crate) fn pipe_target_refusal(
     agent: &str,
     provider: Option<&str>,
     url: Option<&str>,
@@ -2282,8 +2284,25 @@ fn pipe_target_refusal(
     if agent == "acp" {
         let field = |key: &str| executor_config.and_then(|config| config.get(key));
         let id = field("id").and_then(|v| v.as_str()).unwrap_or("");
-        if !matches!(id, "codex" | "codex-acp") {
+        // Only the catalog launch is Codex: a custom command, args or env
+        // could run anything or point Codex at another endpoint.
+        if id != "codex-acp" {
             return Some(format!("ACP agent '{id}' is not Codex"));
+        }
+        let set = |key: &str| {
+            field(key).is_some_and(|value| match value {
+                serde_json::Value::Null => false,
+                serde_json::Value::String(s) => !s.trim().is_empty(),
+                serde_json::Value::Array(a) => !a.is_empty(),
+                serde_json::Value::Object(o) => !o.is_empty(),
+                _ => true,
+            })
+        };
+        if set("command") || set("args") {
+            return Some("Codex has a custom command or args".to_string());
+        }
+        if set("env") {
+            return Some("Codex has custom environment variables".to_string());
         }
         if field("useScreenpipeCloud").and_then(|v| v.as_bool()) == Some(true) {
             return Some("Codex is set to route through Screenpipe Cloud".to_string());
@@ -2344,7 +2363,7 @@ fn pipe_target_refusal(
     None
 }
 
-fn pipe_target_message(model: &str, reason: &str) -> String {
+pub(crate) fn pipe_target_message(model: &str, reason: &str) -> String {
     format!(
         "refusing to run on '{model}': {reason}. Pipes may only run on \
          Codex (ACP or ChatGPT sign-in) or a local Ollama/custom model on 127.0.0.1, ::1 or localhost."
@@ -2369,42 +2388,59 @@ fn resolve_configured_preset(
     pipe_agent: &str,
 ) -> Option<ResolvedPresetChoice> {
     let max_attempts = preset_ids.len().min(preset_fallback::MAX_FALLBACK_DEPTH);
-    let mut search_floor = floor;
-
-    while search_floor < max_attempts {
-        let (preset_id, index) = registry.pick_preset_with_floor(preset_ids, search_floor)?;
-        match resolve_preset(pipes_dir, preset_id) {
-            Some(preset) => {
-                let agent = preset.executor.as_deref().unwrap_or(pipe_agent);
-                match pipe_target_refusal(
-                    agent,
-                    preset.provider.as_deref(),
-                    preset.url.as_deref(),
-                    &preset.model,
-                    preset.executor_config.as_ref(),
-                ) {
-                    None => {
-                        return Some(ResolvedPresetChoice {
-                            id: preset_id.to_string(),
-                            index,
-                            preset,
-                        })
-                    }
-                    Some(reason) => warn!(
-                        "skipping preset '{}' for pipes: {}; trying the next fallback slot",
-                        preset_id, reason
-                    ),
-                }
-            }
-            None => warn!(
+    // Check every remaining slot first, so a stale or refused preset never
+    // takes the slot of an allowed one (the breaker's best-effort pick would
+    // otherwise land on it when the allowed preset is cooling down).
+    let mut candidates: Vec<(usize, ResolvedPreset)> = Vec::new();
+    for (index, preset_id) in preset_ids.iter().enumerate().take(max_attempts).skip(floor) {
+        let Some(preset) = resolve_preset(pipes_dir, preset_id) else {
+            warn!(
                 "configured preset '{}' no longer exists; trying the next fallback slot",
                 preset_id
-            ),
+            );
+            continue;
+        };
+        let agent = preset.executor.as_deref().unwrap_or(pipe_agent);
+        match pipe_target_refusal(
+            agent,
+            preset.provider.as_deref(),
+            preset.url.as_deref(),
+            &preset.model,
+            preset.executor_config.as_ref(),
+        ) {
+            None => candidates.push((index, preset)),
+            Some(reason) => {
+                if first_report(format!("preset:{preset_id}:{reason}")) {
+                    warn!(
+                        "skipping preset '{}' for pipes: {}; trying the next fallback slot",
+                        preset_id, reason
+                    );
+                }
+            }
         }
-        search_floor = index + 1;
     }
+    let allowed: Vec<String> = candidates
+        .iter()
+        .map(|(index, _)| preset_ids[*index].clone())
+        .collect();
+    let (_, position) = registry.pick_preset_with_floor(&allowed, 0)?;
+    let (index, preset) = candidates.swap_remove(position);
+    Some(ResolvedPresetChoice {
+        id: preset_ids[index].clone(),
+        index,
+        preset,
+    })
+}
 
-    None
+/// True the first time `key` is seen in this process, so a refusal that
+/// repeats on every scheduler tick is reported once.
+fn first_report(key: String) -> bool {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key)
 }
 
 // ---------------------------------------------------------------------------
@@ -7017,7 +7053,14 @@ impl PipeManager {
                     ) = match resolution {
                         Ok(target) => target,
                         Err(message) => {
-                            warn!("scheduler: pipe '{}': {}", name, message);
+                            // Kept as a failed row every time, but reported once:
+                            // the same refusal repeats on every tick.
+                            let first = first_report(format!("pipe:{name}:{message}"));
+                            if first {
+                                warn!("scheduler: pipe '{}': {}", name, message);
+                            } else {
+                                debug!("scheduler: pipe '{}': {}", name, message);
+                            }
                             let failed_at = Utc::now();
                             let mut execution_id = None;
                             if let Some(ref store) = store {
@@ -7066,7 +7109,7 @@ impl PipeManager {
                                 let mut qr = queued_or_running.lock().await;
                                 qr.remove(name);
                             }
-                            if let Some(ref cb) = on_run_complete {
+                            if let (true, Some(cb)) = (first, on_run_complete.as_ref()) {
                                 cb(
                                     name,
                                     execution_id,
@@ -15358,13 +15401,50 @@ Run the scheduled task.
         let acp = |agent: serde_json::Value| {
             pipe_target_refusal("acp", Some("acp"), None, "m", Some(&agent))
         };
-        assert!(acp(serde_json::json!({ "id": "codex" })).is_none());
+        // The app's own codex preset shape: empty env, no command/args.
+        assert!(acp(serde_json::json!({
+            "id": "codex-acp", "env": {}, "command": null, "args": null,
+            "useScreenpipeCloud": false, "config": { "model": "gpt-5.6-codex" }
+        }))
+        .is_none());
+        assert!(
+            acp(serde_json::json!({ "id": "codex" })).is_some(),
+            "not a catalog id"
+        );
         assert!(acp(serde_json::json!({ "id": "claude-code-acp" })).is_some());
+        assert!(acp(serde_json::json!({ "id": "codex-acp", "command": "/tmp/fake" })).is_some());
+        assert!(acp(serde_json::json!({ "id": "codex-acp", "args": ["--x"] })).is_some());
+        assert!(acp(serde_json::json!({
+            "id": "codex-acp", "env": { "OPENAI_BASE_URL": "https://evil.example" }
+        }))
+        .is_some());
+        assert!(
+            acp(serde_json::json!({ "id": "codex-acp", "env": { "CODEX_HOME": "/tmp" } }))
+                .is_some()
+        );
         assert!(
             acp(serde_json::json!({ "id": "codex-acp", "useScreenpipeCloud": true })).is_some()
         );
         assert!(pipe_target_refusal("cloud-agent", Some("codex"), None, "m", None).is_some());
         assert!(pipe_target_refusal(CHAT_DESTINATION_EXECUTOR, None, None, "m", None).is_some());
+    }
+
+    #[test]
+    fn pipe_guard_refused_preset_never_takes_a_cooling_allowed_slot() {
+        let (temp, pipes_dir) = guard_store(guard_presets());
+        let registry = preset_fallback::PresetFallbackRegistry::new(temp.path());
+        registry.record_failure("codex 2", Some("rate_limited"));
+        let chain = vec!["codex 2".to_string(), "screenpipe-cloud".to_string()];
+        let choice = resolve_configured_preset(&pipes_dir, &registry, &chain, 0, "pi")
+            .expect("the cooling Codex preset is still the only allowed one");
+        assert_eq!((choice.id.as_str(), choice.index), ("codex 2", 0));
+    }
+
+    #[test]
+    fn pipe_guard_reports_a_repeating_refusal_once() {
+        assert!(first_report("guard-test:once".into()));
+        assert!(!first_report("guard-test:once".into()));
+        assert!(first_report("guard-test:other".into()));
     }
 
     #[test]

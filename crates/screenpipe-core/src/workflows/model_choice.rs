@@ -11,6 +11,32 @@ pub const PRIVATE_MODEL: &str = "glm-5.3-flash-reap50-iq3m";
 pub fn selected_provider() -> Result<ResolvedPreset> {
     read_provider(&crate::paths::default_screenpipe_data_dir())
 }
+/// The Workflows AI that a pipe in `working_dir` really runs on (Pi swaps it
+/// in for workflow tasks), checked against the pipes rule. `None` for a pipe
+/// that is not a workflow task. Fails closed: an unreadable or refused choice
+/// is an error, never a fallback.
+pub(crate) fn pipe_task_provider(
+    working_dir: &Path,
+    base: &Path,
+) -> Result<Option<ResolvedPreset>> {
+    if crate::workflows::pipeline::task_at(working_dir).is_none() {
+        return Ok(None);
+    }
+    let preset = read_provider(base)?;
+    if let Some(reason) = crate::pipes::pipe_target_refusal(
+        "pi",
+        preset.provider.as_deref(),
+        preset.url.as_deref(),
+        &preset.model,
+        None,
+    ) {
+        bail!(
+            "workflow task: {}",
+            crate::pipes::pipe_target_message(&preset.model, &reason)
+        );
+    }
+    Ok(Some(preset))
+}
 fn read_provider(base: &Path) -> Result<ResolvedPreset> {
     let text = match std::fs::read_to_string(base.join("workflows-model.json")) {
         Ok(text) => text,
@@ -79,6 +105,34 @@ mod tests {
             std::fs::write(&path, invalid).unwrap();
             assert!(read_provider(dir.path()).is_err());
         }
+    }
+    #[test]
+    fn workflow_task_pipes_refuse_the_cloud_default() {
+        let base = tempfile::tempdir().unwrap();
+        let task = base.path().join(crate::workflows::pipeline::TASKS[0]);
+        std::fs::create_dir_all(&task).unwrap();
+        std::fs::write(task.join("pipe.md"), "---\nschedule: manual\n---\nx\n").unwrap();
+        // workflows-model.json missing: the default is Screenpipe Cloud.
+        let error = pipe_task_provider(&task, base.path())
+            .err()
+            .expect("cloud default refused")
+            .to_string();
+        assert!(error.contains("refusing to run"), "{error}");
+
+        std::fs::write(
+            base.path().join("workflows-model.json"),
+            r#"{"mode":"preset:local"}"#,
+        )
+        .unwrap();
+        std::fs::write(base.path().join("store.bin"), r#"{"settings":{"aiPresets":[
+            {"id":"local","provider":"native-ollama","model":"qwen3:8b","url":"http://127.0.0.1:11434/v1"}
+        ]}}"#).unwrap();
+        let preset = pipe_task_provider(&task, base.path()).unwrap().unwrap();
+        assert_eq!(preset.provider.as_deref(), Some("ollama"));
+
+        let plain = base.path().join("not-a-task");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(pipe_task_provider(&plain, base.path()).unwrap().is_none());
     }
     #[test]
     fn resolves_exact_current_preset_and_never_falls_back_to_cloud() {
