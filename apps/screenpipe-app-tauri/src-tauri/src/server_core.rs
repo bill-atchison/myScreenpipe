@@ -1532,6 +1532,7 @@ impl ServerCore {
                 Arc::clone(&db),
                 local_data_dir.clone(),
                 config.async_pii_redaction,
+                config.snippet_ai_model.clone(),
             ));
         } else if let Err(e) = screenpipe_engine::snippet_worker::forget_progress(&local_data_dir) {
             // The next opt-in starts fresh: no copies from the off period.

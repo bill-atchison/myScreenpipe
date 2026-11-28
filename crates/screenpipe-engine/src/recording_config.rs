@@ -50,6 +50,8 @@ pub struct RecordingConfig {
     /// Opt in to the snippet worker; also turns clipboard rows on
     /// (`disable_clipboard_capture` is false whenever this is true).
     pub enable_snippet_capture: bool,
+    /// Local Ollama model the snippet worker titles snippets with.
+    pub snippet_ai_model: String,
     /// Skip timeline cache warm-up and per-frame/audio buffering when capture
     /// is off or the legacy timeline gate is set. The streaming endpoint can
     /// still read saved history directly from the database.
@@ -321,6 +323,7 @@ impl RecordingConfig {
             semantic_context_mode: settings.semantic_context_mode,
             enable_semantic_search: settings.enable_semantic_search,
             enable_snippet_capture: settings.enable_snippet_capture,
+            snippet_ai_model: settings.snippet_ai_model.clone(),
             disable_timeline: settings.timeline_cache_disabled(),
             use_pii_removal: settings.use_pii_removal,
             async_pii_redaction: settings.async_pii_redaction,
@@ -708,12 +711,14 @@ mod tests {
     fn snippet_capture_turns_on_clipboard_content_only() {
         let settings = screenpipe_config::RecordingSettings {
             enable_snippet_capture: true,
+            snippet_ai_model: "llama3.2:3b".into(),
             disable_clipboard_capture: true,
             disable_keyboard_capture: true,
             ..Default::default()
         };
         let config = build(&settings);
         assert!(config.enable_snippet_capture);
+        assert_eq!(config.snippet_ai_model, "llama3.2:3b");
         let ui = config.to_ui_recorder_config();
         assert!(ui.capture_clipboard);
         assert!(ui.capture_clipboard_content);

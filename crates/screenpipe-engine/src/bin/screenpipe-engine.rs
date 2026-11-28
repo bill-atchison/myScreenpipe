@@ -2397,6 +2397,7 @@ async fn run(cli: Cli, record_arg_sources: RecordArgSources) -> anyhow::Result<(
             Arc::clone(&db),
             local_data_dir.clone(),
             config.async_pii_redaction,
+            config.snippet_ai_model.clone(),
         )
     });
     if !config.enable_snippet_capture {

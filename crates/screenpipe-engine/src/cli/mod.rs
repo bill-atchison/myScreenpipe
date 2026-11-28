@@ -682,6 +682,15 @@ pub struct RecordArgs {
     )]
     pub enable_snippet_capture: bool,
 
+    /// Local Ollama model that titles and tags saved snippets
+    /// (`ollama pull <model>`). Only Ollama on 127.0.0.1 is ever called.
+    #[arg(
+        long,
+        env = "SCREENPIPE_SNIPPET_AI_MODEL",
+        default_value = "qwen2.5-coder:7b"
+    )]
+    pub snippet_ai_model: String,
+
     /// Windows to ignore (case-insensitive contains). Use `App::Title` to
     /// scope to one window of one app (e.g. `Slack::#hr`). `::title` matches
     /// any app whose focused window title contains `title`. `App::` blocks
@@ -983,6 +992,7 @@ pub struct RecordArgSources {
     pub enable_semantic_context: bool,
     pub enable_semantic_search: bool,
     pub enable_snippet_capture: bool,
+    pub snippet_ai_model: bool,
     pub ignored_windows: bool,
     pub included_windows: bool,
     pub ignored_urls: bool,
@@ -1064,6 +1074,10 @@ impl RecordArgSources {
                 record.value_source("enable_snippet_capture"),
                 Some(ValueSource::CommandLine | ValueSource::EnvVariable)
             ),
+            snippet_ai_model: matches!(
+                record.value_source("snippet_ai_model"),
+                Some(ValueSource::CommandLine | ValueSource::EnvVariable)
+            ),
             ignored_windows: from_command_line(record, "ignored_windows"),
             included_windows: from_command_line(record, "included_windows"),
             ignored_urls: from_command_line(record, "ignored_urls"),
@@ -1125,6 +1139,7 @@ impl RecordArgSources {
             || self.enable_semantic_context
             || self.enable_semantic_search
             || self.enable_snippet_capture
+            || self.snippet_ai_model
             || self.ignored_windows
             || self.included_windows
             || self.ignored_urls
@@ -1301,6 +1316,7 @@ impl RecordArgs {
             semantic_context_mode,
             enable_semantic_search: self.enable_semantic_search,
             enable_snippet_capture: self.enable_snippet_capture,
+            snippet_ai_model: self.snippet_ai_model.clone(),
             // CLI has no --disable-timeline flag; the desktop app drives this
             // toggle. Default to enabled (timeline on) for the engine binary.
             disable_timeline: false,
@@ -1643,6 +1659,9 @@ impl RecordArgs {
         }
         if sources.enable_snippet_capture {
             settings.enable_snippet_capture = self.enable_snippet_capture;
+        }
+        if sources.snippet_ai_model {
+            settings.snippet_ai_model = self.snippet_ai_model.clone();
         }
         // An explicit --monitor-id or --use-all-monitors means the user wants
         // vision on, so it clears a persisted disable_vision:true (the #3648
@@ -3046,6 +3065,27 @@ mod tests {
             ui.clipboard_content_max_bytes,
             screenpipe_a11y::events::SNIPPET_CLIPBOARD_CONTENT_MAX_BYTES
         );
+    }
+
+    #[test]
+    fn snippet_ai_model_flag_defaults_and_overrides_saved_choice() {
+        let argv = ["screenpipe", "record"];
+        assert_eq!(
+            record_args(argv).to_recording_settings().snippet_ai_model,
+            "qwen2.5-coder:7b"
+        );
+        let mut saved = screenpipe_config::RecordingSettings {
+            snippet_ai_model: "saved:1b".into(),
+            ..Default::default()
+        };
+        record_args(argv).apply_explicit_overrides(&mut saved, &record_sources(argv));
+        assert_eq!(saved.snippet_ai_model, "saved:1b", "absent flag keeps it");
+
+        let argv = ["screenpipe", "record", "--snippet-ai-model", "llama3.2:3b"];
+        let sources = record_sources(argv);
+        assert!(sources.has_recording_override());
+        record_args(argv).apply_explicit_overrides(&mut saved, &sources);
+        assert_eq!(saved.snippet_ai_model, "llama3.2:3b");
     }
 
     #[test]

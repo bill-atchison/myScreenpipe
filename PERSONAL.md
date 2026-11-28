@@ -349,6 +349,24 @@ cargo test -p screenpipe-engine --lib recall_eval -- --ignored --nocapture
 - Any `receipt_key` bump deletes and rebuilds every vector, which takes a while
   on a long history.
 
+## Code snippets: titles from local Ollama
+
+With snippet capture on (`--enable-snippet-capture`), the snippet worker gives
+each new snippet a title, a one-sentence description and 2 to 5 tags, using a
+**local** Ollama model. Nothing leaves the Mac: the worker only ever calls
+`http://127.0.0.1:11434/api/chat`, refuses any non-loopback address, ignores
+proxy settings and follows no redirects. No pipe and no cloud model is involved.
+
+Set up once: install Ollama, then `ollama pull qwen2.5-coder:7b`. Pick another
+model with the `snippetAiModel` setting, `--snippet-ai-model <model>` or
+`SCREENPIPE_SNIPPET_AI_MODEL` (default `qwen2.5-coder:7b`). There is no Settings
+UI for it.
+
+While Ollama is not running or the model is not pulled, snippets stay untitled
+and are retried each minute; the log says why once per cause. Model output that
+is not valid JSON or looks like a secret is replaced by the title "Snippet" and
+the language as the only tag.
+
 ## Change log: upstream files touched
 
 Keep this list complete so upstream merges stay easy to review.

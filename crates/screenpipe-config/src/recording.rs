@@ -481,6 +481,11 @@ pub struct RecordingSettings {
     #[serde(rename = "enableSnippetCapture", default)]
     pub enable_snippet_capture: bool,
 
+    /// Local Ollama model that titles and tags saved snippets. Only the
+    /// loopback Ollama is ever called.
+    #[serde(rename = "snippetAiModel", default = "default_snippet_ai_model")]
+    pub snippet_ai_model: String,
+
     /// Legacy timeline gate retained for managed deployments and compatibility.
     /// Consumer installs migrate visibility to sidebarNavLayout. Screenshot
     /// capture controls cache work through `timeline_cache_disabled`.
@@ -1030,6 +1035,7 @@ impl Default for RecordingSettings {
             semantic_context_mode: SemanticContextMode::Memory,
             enable_semantic_search: false,
             enable_snippet_capture: false,
+            snippet_ai_model: default_snippet_ai_model(),
             disable_timeline: false,
             monitor_ids: vec![],
             use_all_monitors: true,
@@ -1129,6 +1135,10 @@ pub fn default_experimental_meeting_piggyback() -> bool {
 
 fn default_max_snapshot_width() -> u32 {
     1920
+}
+
+pub fn default_snippet_ai_model() -> String {
+    "qwen2.5-coder:7b".to_string()
 }
 
 fn default_extraction_thread_priority() -> String {
@@ -1701,6 +1711,10 @@ mod tests {
         let legacy: RecordingSettings = serde_json::from_str("{}").unwrap();
         assert!(!legacy.enable_snippet_capture);
         assert!(!RecordingSettings::default().enable_snippet_capture);
+        assert_eq!(legacy.snippet_ai_model, "qwen2.5-coder:7b");
+        let model: RecordingSettings =
+            serde_json::from_str(r#"{"snippetAiModel":"llama3.2:3b"}"#).unwrap();
+        assert_eq!(model.snippet_ai_model, "llama3.2:3b");
         let on: RecordingSettings =
             serde_json::from_str(r#"{"enableSnippetCapture":true,"disableClipboardCapture":true}"#)
                 .unwrap();

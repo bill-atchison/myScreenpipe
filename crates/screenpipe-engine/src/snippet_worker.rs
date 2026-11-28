@@ -348,7 +348,7 @@ fn secret_token(token: &str) -> bool {
     changes >= 4
 }
 
-fn contains_secret(text: &str) -> bool {
+pub(crate) fn contains_secret(text: &str) -> bool {
     text.contains("PRIVATE KEY-----")
         || SECRET_ASSIGNMENTS.iter().any(|r| r.is_match(text))
         || text
@@ -738,20 +738,37 @@ pub async fn pass(
     Ok((state, stats))
 }
 
-/// Save snippets for the engine's lifetime; aborted on shutdown. Spawned
-/// only while snippet capture is enabled.
+/// Save snippets, then title them with the local Ollama `ai_model`, for the
+/// engine's lifetime; aborted on shutdown. Spawned only while snippet
+/// capture is enabled.
+// ponytail: enrichment runs after each pass, so a slow model delays the next
+// save by up to 10 replies; give it its own task if that starts to matter.
 pub fn spawn(
     db: Arc<DatabaseManager>,
     data_dir: PathBuf,
     wait_for_redaction: bool,
+    ai_model: String,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let governor = ResourceGovernor::global();
         let state_path = data_dir.join(STATE_FILE);
-        info!(wait_for_redaction, "snippets: worker started");
+        let ollama = crate::snippet_enrich::OllamaClient::new(
+            crate::snippet_enrich::OLLAMA_CHAT_URL,
+            &ai_model,
+        )
+        .map_err(|e| warn!("snippets: enrichment off: {e:#}"))
+        .ok();
+        info!(wait_for_redaction, ai_model, "snippets: worker started");
         loop {
             if let Err(e) = pass(&db, &governor, wait_for_redaction, &state_path).await {
                 warn!("snippets: pass failed, retrying: {e:#}");
+            }
+            if let Some(ollama) = &ollama {
+                if let Err(e) =
+                    crate::snippet_enrich::pass(&db, &governor, |body| ollama.chat(body)).await
+                {
+                    warn!("snippets: enrichment failed, retrying: {e:#}");
+                }
             }
             tokio::time::sleep(INTERVAL).await;
         }
