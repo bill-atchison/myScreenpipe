@@ -40,17 +40,18 @@ Every pipe, built-in or yours, runs only on:
 
 - **Codex**: an ACP preset whose agent is `codex` or `codex-acp`, not routed
   through Screenpipe Cloud; or
+- **Codex through your ChatGPT sign-in**: an `openai-chatgpt` preset whose URL
+  is empty or an https URL on `api.openai.com` or `chatgpt.com`; or
 - **a local model**: an Ollama or custom preset whose URL host is `127.0.0.1`,
   `::1` or `localhost`, and whose model name does not contain `cloud`.
 
-Screenpipe Cloud and every other remote provider (OpenAI or ChatGPT sign-in,
+Screenpipe Cloud and every other remote provider (OpenAI with an API key,
 Anthropic, cloud agents, running in an existing chat) are refused. A refused
 preset in a pipe's fallback chain or `*` is skipped with one warning. If no
 allowed preset is left, the run fails with an error that says why; nothing is
 sent. This applies to every build of this fork, flagged or not, and has no
 setting to turn it off. Code: `pipe_target_refusal` in
-`crates/screenpipe-core/src/pipes/mod.rs`. To allow another remote provider as
-Codex, add it to `PIPE_REMOTE_PROVIDERS` there.
+`crates/screenpipe-core/src/pipes/mod.rs`.
 
 The app chat and other non-pipe AI features are not covered by this rule.
 

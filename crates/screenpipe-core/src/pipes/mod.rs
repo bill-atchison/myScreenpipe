@@ -2256,13 +2256,16 @@ fn prepare_preset_for_run(config: &PipeConfig, preset: &mut ResolvedPreset) {
 /// Pipe providers (as `resolve_preset` maps them) that run a model on this
 /// machine; each must also point at a loopback host.
 const PIPE_LOCAL_PROVIDERS: &[&str] = &["ollama", "custom"];
-/// Remote pipe providers the owner allows as Codex, without a loopback check.
-/// Empty until the owner decides whether `openai-chatgpt` counts as Codex.
-const PIPE_REMOTE_PROVIDERS: &[&str] = &[];
+/// ChatGPT sign-in (Codex OAuth) counts as Codex, but only against OpenAI's
+/// own https hosts. Plain `openai` is an API key, a different path, and stays
+/// refused.
+const PIPE_CODEX_PROVIDER: &str = "openai-chatgpt";
+const PIPE_CODEX_HOSTS: &[&str] = &["api.openai.com", "chatgpt.com"];
 
 /// Personal-fork rule (PERSONAL.md, "Pipes run only on Codex or a local
-/// model"): a pipe may send what it reads only to Codex over ACP, or to an
-/// Ollama/custom endpoint on loopback (127.0.0.1, ::1 or `localhost`).
+/// model"): a pipe may send what it reads only to Codex (ACP or ChatGPT
+/// sign-in), or to an Ollama/custom endpoint on loopback (127.0.0.1, ::1 or
+/// `localhost`).
 /// Everything else, Screenpipe Cloud included, is refused. Enforced
 /// unconditionally: the only personal-build marker is a compile-time env var
 /// read by src-tauri, and a privacy guard must not vanish in an unflagged or
@@ -2301,8 +2304,19 @@ fn pipe_target_refusal(
         return Some(format!("executor '{agent}' does not run on a local model"));
     }
     let provider_name = provider.unwrap_or("none");
-    if PIPE_REMOTE_PROVIDERS.contains(&provider_name) {
-        return None;
+    if provider_name == PIPE_CODEX_PROVIDER {
+        let Some(url) = url.map(str::trim).filter(|url| !url.is_empty()) else {
+            return None; // Pi uses its built-in ChatGPT endpoint.
+        };
+        let openai = reqwest::Url::parse(url).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url
+                    .host_str()
+                    .is_some_and(|host| PIPE_CODEX_HOSTS.contains(&host))
+        });
+        return (!openai).then(|| {
+            format!("ChatGPT URL '{url}' is not https://api.openai.com or https://chatgpt.com")
+        });
     }
     if !PIPE_LOCAL_PROVIDERS.contains(&provider_name) {
         return Some(format!("provider '{provider_name}' is not a local model"));
@@ -2333,7 +2347,7 @@ fn pipe_target_refusal(
 fn pipe_target_message(model: &str, reason: &str) -> String {
     format!(
         "refusing to run on '{model}': {reason}. Pipes may only run on \
-         Codex (ACP) or a local Ollama/custom model on 127.0.0.1, ::1 or localhost."
+         Codex (ACP or ChatGPT sign-in) or a local Ollama/custom model on 127.0.0.1, ::1 or localhost."
     )
 }
 
@@ -5089,7 +5103,7 @@ impl PipeManager {
                             format!("available presets: {}", available.join(", "))
                         };
                         let error = anyhow!(
-                            "pipe '{}': none of the configured presets from fallback slot {} onward exist in settings or are allowed for pipes (Codex ACP or a loopback local model) — {}. \
+                            "pipe '{}': none of the configured presets from fallback slot {} onward exist in settings or are allowed for pipes (Codex ACP, ChatGPT sign-in or a loopback local model) — {}. \
                              Set one of those in the pipe's `preset:` field or create the missing preset.",
                             name,
                             retry_depth + 1,
@@ -6937,7 +6951,7 @@ impl PipeManager {
                                         format!("available presets: {}", available.join(", "))
                                     };
                                     format!(
-                                        "none of the configured fallback presets exist in settings or are allowed for pipes (Codex ACP or a loopback local model; {available_hint})"
+                                        "none of the configured fallback presets exist in settings or are allowed for pipes (Codex ACP, ChatGPT sign-in or a loopback local model; {available_hint})"
                                     )
                                 };
                                 Err(message)
@@ -15248,10 +15262,10 @@ Run the scheduled task.
     fn guard_presets() -> serde_json::Value {
         serde_json::json!([
             { "id": "screenpipe-cloud", "provider": "screenpipe-cloud", "model": "auto", "defaultPreset": true },
-            { "id": "chatgpt", "provider": "openai-chatgpt", "model": "gpt-5.6-terra", "url": "https://api.openai.com/v1" },
             { "id": "claude", "provider": "anthropic", "model": "claude-sonnet-4-5", "apiKey": "k" },
             { "id": "codex 2", "provider": "acp", "model": "codex-acp", "acpAgent": { "id": "codex-acp" } },
-            { "id": "ollama", "provider": "native-ollama", "model": "qwen3:8b", "url": "http://127.0.0.1:11434/v1" }
+            { "id": "ollama", "provider": "native-ollama", "model": "qwen3:8b", "url": "http://127.0.0.1:11434/v1" },
+            { "id": "chatgpt", "provider": "openai-chatgpt", "model": "gpt-5.6-terra", "url": "https://api.openai.com/v1" }
         ])
     }
 
@@ -15277,7 +15291,31 @@ Run the scheduled task.
             refusal_for(&pipes_dir, "ollama").is_none(),
             "loopback ollama allowed"
         );
-        for refused in ["screenpipe-cloud", "chatgpt", "claude"] {
+        assert!(
+            refusal_for(&pipes_dir, "chatgpt").is_none(),
+            "ChatGPT sign-in allowed"
+        );
+        let chatgpt = |url: Option<&str>| {
+            pipe_target_refusal("pi", Some("openai-chatgpt"), url, "gpt-5.6-terra", None)
+        };
+        assert!(chatgpt(None).is_none(), "default ChatGPT endpoint allowed");
+        assert!(chatgpt(Some("")).is_none());
+        assert!(chatgpt(Some("https://chatgpt.com/backend-api")).is_none());
+        assert!(chatgpt(Some("https://evil.example/v1")).is_some());
+        assert!(chatgpt(Some("http://api.openai.com/v1")).is_some());
+        assert!(chatgpt(Some("https://api.openai.com.evil.example/v1")).is_some());
+        assert!(
+            pipe_target_refusal(
+                "pi",
+                Some("openai"),
+                Some("https://api.openai.com/v1"),
+                "gpt-5",
+                None
+            )
+            .is_some(),
+            "plain OpenAI API key refused"
+        );
+        for refused in ["screenpipe-cloud", "claude"] {
             assert!(
                 refusal_for(&pipes_dir, refused).is_some(),
                 "{refused} must be refused"
@@ -15355,11 +15393,7 @@ x
             .expect("wildcard reaches codex");
         assert_eq!(choice.id, "codex 2");
 
-        let refused = vec![
-            "screenpipe-cloud".to_string(),
-            "chatgpt".to_string(),
-            "claude".to_string(),
-        ];
+        let refused = vec!["screenpipe-cloud".to_string(), "claude".to_string()];
         assert!(resolve_configured_preset(&pipes_dir, &registry, &refused, 0, "pi").is_none());
     }
 
@@ -15431,14 +15465,11 @@ x
         // Every candidate refused: the run fails with a clear error.
         let (result, attempts) = guarded_run(
             guard_presets(),
-            "model: auto\npreset:\n  - screenpipe-cloud\n  - chatgpt\n  - claude\n",
+            "model: auto\npreset:\n  - screenpipe-cloud\n  - claude\n",
         )
         .await;
         let error = result.expect_err("all candidates refused").to_string();
-        assert!(
-            error.contains("Codex ACP or a loopback local model"),
-            "{error}"
-        );
+        assert!(error.contains("a loopback local model"), "{error}");
         assert!(attempts.is_empty());
     }
 
