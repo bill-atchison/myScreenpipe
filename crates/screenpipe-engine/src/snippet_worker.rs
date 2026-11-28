@@ -752,20 +752,25 @@ pub fn spawn(
     tokio::spawn(async move {
         let governor = ResourceGovernor::global();
         let state_path = data_dir.join(STATE_FILE);
-        let ollama = crate::snippet_enrich::OllamaClient::new(
-            crate::snippet_enrich::OLLAMA_CHAT_URL,
-            &ai_model,
-        )
-        .map_err(|e| warn!("snippets: enrichment off: {e:#}"))
-        .ok();
+        let ollama =
+            crate::snippet_enrich::OllamaClient::new(crate::snippet_enrich::OLLAMA_URL, &ai_model)
+                .map_err(|e| warn!("snippets: enrichment off: {e:#}"))
+                .ok();
+        let mut backoff = crate::snippet_enrich::Backoff::default();
         info!(wait_for_redaction, ai_model, "snippets: worker started");
         loop {
             if let Err(e) = pass(&db, &governor, wait_for_redaction, &state_path).await {
                 warn!("snippets: pass failed, retrying: {e:#}");
             }
             if let Some(ollama) = &ollama {
-                if let Err(e) =
-                    crate::snippet_enrich::pass(&db, &governor, |body| ollama.chat(body)).await
+                if let Err(e) = crate::snippet_enrich::pass(
+                    &db,
+                    &governor,
+                    &mut backoff,
+                    || ollama.check_local(),
+                    |body| ollama.chat(body),
+                )
+                .await
                 {
                     warn!("snippets: enrichment failed, retrying: {e:#}");
                 }

@@ -2,18 +2,27 @@
 // https://screenpipe.com
 
 //! Titles, descriptions and tags for saved snippets, from a local Ollama
-//! model (`snippetAiModel`, default `qwen2.5-coder:7b`). Runs after each
-//! snippet worker pass, at most `MAX_PER_PASS` snippets, one background CPU
-//! permit per snippet.
+//! model (`snippetAiModel`, default `qwen2.5-coder:14b`). Runs after each
+//! snippet worker pass, at most `MAX_PER_PASS` snippets.
 //!
 //! Privacy: snippet text never leaves the machine. The only destination is
-//! Ollama on loopback (`OLLAMA_CHAT_URL`); `OllamaClient::new` refuses any
-//! other host, and the client ignores proxy settings and follows no
-//! redirects. Model output that looks like a secret is never written.
+//! Ollama on a loopback IP (`OLLAMA_URL`); `OllamaClient::new` refuses any
+//! other host and any model whose name says "cloud", and the client ignores
+//! proxy settings and follows no redirects. Before each pass `/api/show` must
+//! confirm the model runs locally: Ollama marks a model it proxies to
+//! ollama.com (a `*-cloud` model or an alias built `FROM` one) with
+//! `remote_host` / `remote_model`, and an error or unreadable reply counts
+//! as remote too. Model output that looks like a secret is never written.
 //!
-//! When Ollama is not running or the model is not pulled, the snippets stay
-//! unenriched and are retried next pass; each distinct cause is logged once
-//! per process.
+//! CPU: a background CPU permit is taken before each call only to wait for
+//! the lane and for a suspension to end; it is dropped before the call
+//! (Ollama's CPU is not ours) and the worker then rests at least as long as
+//! the call took.
+//!
+//! When Ollama is not running, the model is not pulled or not local, or a
+//! reply is empty, the snippets stay unenriched and enrichment backs off
+//! (2^n minutes after n failures in a row, at most an hour); each distinct
+//! cause is logged once per process.
 
 use crate::snippet_worker::contains_secret;
 use anyhow::{bail, Result};
@@ -29,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
-pub const OLLAMA_CHAT_URL: &str = "http://127.0.0.1:11434/api/chat";
+pub const OLLAMA_URL: &str = "http://127.0.0.1:11434";
 const MAX_PER_PASS: i64 = 10;
 const CONTENT_CHARS: usize = 4_000;
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -37,8 +46,9 @@ const MAX_TITLE: usize = 60;
 const MAX_DESCRIPTION: usize = 200;
 const MAX_TAGS: usize = 5;
 const MAX_TAG_CHARS: usize = 40;
-const MIN_COOLDOWN: Duration = Duration::from_millis(50);
-const MAX_COOLDOWN: Duration = Duration::from_secs(10);
+const MAX_CAUSE_CHARS: usize = 200;
+const MIN_REST: Duration = Duration::from_millis(50);
+const MAX_BACKOFF: Duration = Duration::from_secs(60 * 60);
 
 const SYSTEM: &str = "You label code snippets a developer copied. Reply with JSON only: \
 {\"title\": string, \"description\": string, \"tags\": [string]}. \
@@ -48,27 +58,53 @@ tags: 2 to 5 short lowercase tags: the language or tool, the topic, and project:
 only when the window title or path names one of dtpos, canopy, myscreenpipe, multiterminal. \
 Never copy secrets, tokens, passwords or keys into any field.";
 
-/// Only loopback hosts: snippet text must not leave the machine.
+/// Only loopback IP literals: snippet text must not leave the machine, and a
+/// host name could resolve anywhere.
 pub fn loopback_url(url: &str) -> Result<reqwest::Url> {
     let parsed = reqwest::Url::parse(url)?;
     let host = parsed.host_str().unwrap_or("");
     let ip = host.trim_start_matches('[').trim_end_matches(']');
-    let loopback = host == "localhost" || ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    let loopback = ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
     if parsed.scheme() != "http" || !loopback {
-        bail!("snippet enrichment only calls Ollama on loopback, refusing {url}");
+        bail!("snippet enrichment only calls Ollama on a loopback IP, refusing {url}");
     }
     Ok(parsed)
 }
 
+/// Why `/api/show` says the model does not run on this machine.
+fn remote_marker(show: &Value) -> Option<String> {
+    for key in ["remote_host", "remote_model"] {
+        match &show[key] {
+            Value::Null => {}
+            Value::String(s) if s.is_empty() => {}
+            value => return Some(format!("{key} {value}")),
+        }
+    }
+    let parent = show["details"]["parent_model"].as_str().unwrap_or("");
+    parent
+        .to_lowercase()
+        .contains("cloud")
+        .then(|| format!("parent_model {parent}"))
+}
+
 pub struct OllamaClient {
     client: reqwest::Client,
-    url: reqwest::Url,
+    chat_url: reqwest::Url,
+    show_url: reqwest::Url,
     model: String,
 }
 
 impl OllamaClient {
-    pub fn new(url: &str, model: &str) -> Result<Self> {
-        let url = loopback_url(url)?;
+    /// `base` is Ollama's root, e.g. `OLLAMA_URL`.
+    pub fn new(base: &str, model: &str) -> Result<Self> {
+        let base = loopback_url(base)?;
+        let model = model.trim();
+        if model.is_empty() {
+            bail!("snippetAiModel is empty");
+        }
+        if model.to_lowercase().contains("cloud") {
+            bail!("{model} looks like an Ollama cloud model; snippets stay on this machine");
+        }
         let client = reqwest::Client::builder()
             // A proxy or a redirect would send the snippet somewhere else.
             .no_proxy()
@@ -77,23 +113,23 @@ impl OllamaClient {
             .build()?;
         Ok(Self {
             client,
-            url,
+            chat_url: base.join("api/chat")?,
+            show_url: base.join("api/show")?,
             model: model.to_string(),
         })
     }
 
-    /// The model's reply text, or `Err(cause)` when Ollama cannot answer.
-    pub async fn chat(&self, mut body: Value) -> Result<String, String> {
-        body["model"] = json!(self.model);
+    /// A successful JSON object reply, or `Err(cause)`.
+    async fn post(&self, url: &reqwest::Url, body: &Value) -> Result<Value, String> {
         let response = self
             .client
-            .post(self.url.clone())
-            .json(&body)
+            .post(url.clone())
+            .json(body)
             .send()
             .await
             .map_err(|e| {
                 if e.is_connect() {
-                    format!("Ollama is not running at {}", self.url)
+                    format!("Ollama is not running at {OLLAMA_URL}")
                 } else if e.is_timeout() {
                     "Ollama timed out".to_string()
                 } else {
@@ -109,14 +145,41 @@ impl OllamaClient {
             // 404 with "model ... not found" when the model is not pulled.
             let error = reply["error"].as_str().unwrap_or("");
             return Err(format!(
-                "Ollama {status} for model {}: {error} (ollama pull {})",
+                "Ollama {status} for model {}: {error} (is it pulled? ollama pull {})",
                 self.model, self.model
             ));
         }
-        Ok(reply["message"]["content"]
-            .as_str()
-            .unwrap_or("")
-            .to_string())
+        if !reply.is_object() {
+            return Err(format!("Ollama sent an unexpected reply ({status})"));
+        }
+        Ok(reply)
+    }
+
+    /// `Ok` only when Ollama confirms the model runs on this machine.
+    pub async fn check_local(&self) -> Result<(), String> {
+        let show = self
+            .post(&self.show_url, &json!({"model": self.model}))
+            .await?;
+        match remote_marker(&show) {
+            Some(marker) => Err(format!(
+                "model {} is an Ollama cloud model ({marker}); snippets stay on this machine",
+                self.model
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// The model's reply text, or `Err(cause)` when Ollama cannot answer.
+    pub async fn chat(&self, mut body: Value) -> Result<String, String> {
+        body["model"] = json!(self.model);
+        let reply = self.post(&self.chat_url, &body).await?;
+        match reply["message"]["content"].as_str() {
+            Some(content) if !content.trim().is_empty() => Ok(content.to_string()),
+            _ => Err(format!(
+                "Ollama sent an empty reply for model {}",
+                self.model
+            )),
+        }
     }
 }
 
@@ -215,28 +278,57 @@ fn warn_once(cause: &str) -> bool {
     first
 }
 
+/// Consecutive Ollama failures and when to try again.
+#[derive(Debug, Default)]
+pub struct Backoff {
+    failures: u32,
+    until: Option<Instant>,
+}
+
+/// 2^n minutes after n failures in a row, at most an hour.
+fn backoff_delay(failures: u32) -> Duration {
+    (Duration::from_secs(60) * 2u32.pow(failures.min(6))).min(MAX_BACKOFF)
+}
+
+impl Backoff {
+    fn failed(&mut self, now: Instant) {
+        self.failures += 1;
+        self.until = Some(now + backoff_delay(self.failures));
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EnrichStats {
     pub enriched: u64,
     /// Written with the fallback title (invalid or secret-shaped output).
     pub fallback: u64,
-    /// Why Ollama could not answer; the rest wait for the next pass.
+    /// Why Ollama could not be used; the rest wait for a later pass.
     pub unavailable: Option<String>,
+    /// Skipped: backing off after failures.
+    pub backing_off: bool,
 }
 
-/// Enrich up to `MAX_PER_PASS` unenriched snippets with `ask`, the chat
-/// call (the real one is `OllamaClient::chat`). The database is not held
-/// across the call.
-pub async fn pass<F, Fut>(
+/// Enrich up to `MAX_PER_PASS` unenriched snippets. `check` must confirm the
+/// model is local (`OllamaClient::check_local`) and `ask` is the chat call
+/// (`OllamaClient::chat`). The database is not held across either.
+pub async fn pass<C, CF, A, AF>(
     db: &DatabaseManager,
     governor: &Arc<ResourceGovernor>,
-    ask: F,
+    backoff: &mut Backoff,
+    check: C,
+    ask: A,
 ) -> Result<EnrichStats>
 where
-    F: Fn(Value) -> Fut,
-    Fut: Future<Output = Result<String, String>>,
+    C: FnOnce() -> CF,
+    CF: Future<Output = Result<(), String>>,
+    A: Fn(Value) -> AF,
+    AF: Future<Output = Result<String, String>>,
 {
     let mut stats = EnrichStats::default();
+    if backoff.until.is_some_and(|until| Instant::now() < until) {
+        stats.backing_off = true;
+        return Ok(stats);
+    }
     let snippets = db
         .list_snippets(&SnippetFilter {
             unenriched: true,
@@ -244,17 +336,33 @@ where
             ..Default::default()
         })
         .await?;
+    if snippets.is_empty() {
+        return Ok(stats);
+    }
+    fn unavailable(stats: &mut EnrichStats, backoff: &mut Backoff, cause: String) {
+        let cause: String = cause.chars().take(MAX_CAUSE_CHARS).collect();
+        warn_once(&cause);
+        backoff.failed(Instant::now());
+        stats.unavailable = Some(cause);
+    }
+    if let Err(cause) = check().await {
+        unavailable(&mut stats, backoff, cause);
+        return Ok(stats);
+    }
     for snippet in snippets {
-        let permit = governor.acquire_background_cpu().await;
+        // Wait for the lane and for any suspension, then let go: Ollama's
+        // CPU is another process's, and other background work may run.
+        drop(governor.acquire_background_cpu().await);
         let started = Instant::now();
         let reply = match ask(request(&snippet)).await {
             Ok(reply) => reply,
             Err(cause) => {
-                warn_once(&cause);
-                stats.unavailable = Some(cause);
+                unavailable(&mut stats, backoff, cause);
                 break;
             }
         };
+        let elapsed = started.elapsed();
+        *backoff = Backoff::default();
         let language = snippet.language.as_deref();
         let update = validate(&reply, language).unwrap_or_else(|| {
             stats.fallback += 1;
@@ -263,10 +371,8 @@ where
         if db.update_snippet(snippet.id, &update).await?.is_some() {
             stats.enriched += 1;
         }
-        let cooldown = permit
-            .finish(started.elapsed(), MIN_COOLDOWN, MAX_COOLDOWN)
-            .cooldown;
-        tokio::time::sleep(cooldown).await;
+        // Rest at least as long as the call took: about half the time busy.
+        tokio::time::sleep(elapsed.max(MIN_REST)).await;
     }
     if stats.enriched > 0 {
         debug!(
@@ -282,9 +388,22 @@ where
 mod tests {
     use super::*;
     use screenpipe_db::NewSnippet;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
     fn governor() -> Arc<ResourceGovernor> {
         ResourceGovernor::new(Default::default())
+    }
+
+    async fn local() -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn never_checked() -> Result<(), String> {
+        panic!("checked while backing off")
+    }
+
+    async fn never_asked(_: Value) -> Result<String, String> {
+        panic!("asked a model not confirmed local")
     }
 
     async fn db_with(contents: &[&str]) -> DatabaseManager {
@@ -330,14 +449,20 @@ mod tests {
             "tags": ["Rust", "rust", "project:myscreenpipe", "a", "b", "c", "d"],
         })
         .to_string();
-        let stats = pass(&db, &governor(), |body: Value| {
-            // The request names the snippet's code and context.
-            let user = body["messages"][1]["content"].as_str().unwrap().to_string();
-            assert!(user.contains("let a = b();") && user.contains("myScreenpipe"));
-            assert_eq!(body["stream"], false);
-            let reply = reply.clone();
-            async move { Ok(reply) }
-        })
+        let stats = pass(
+            &db,
+            &governor(),
+            &mut Backoff::default(),
+            local,
+            |body: Value| {
+                // The request names the snippet's code and context.
+                let user = body["messages"][1]["content"].as_str().unwrap().to_string();
+                assert!(user.contains("let a = b();") && user.contains("myScreenpipe"));
+                assert_eq!(body["stream"], false);
+                let reply = reply.clone();
+                async move { Ok(reply) }
+            },
+        )
         .await
         .unwrap();
         assert_eq!((stats.enriched, stats.fallback), (1, 0));
@@ -380,9 +505,13 @@ mod tests {
     #[tokio::test]
     async fn invalid_json_writes_the_safe_fallback() {
         let db = db_with(&["let a = b();"]).await;
-        let stats = pass(&db, &governor(), |_| async {
-            Ok("Sure! Here is a title: Call b".to_string())
-        })
+        let stats = pass(
+            &db,
+            &governor(),
+            &mut Backoff::default(),
+            local,
+            |_| async { Ok("Sure! Here is a title: Call b".to_string()) },
+        )
         .await
         .unwrap();
         assert_eq!((stats.enriched, stats.fallback), (1, 1));
@@ -401,10 +530,9 @@ mod tests {
             r#"{"title":"Login","description":"ok","tags":["sk-proj-4f9aB2cD8eF1gH7iJ3kL6mN0pQ5rS9tU","x"]}"#,
         ];
         let db = db_with(&["let a = b();", "fn c() {}", "let d = 1;"]).await;
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let stats = pass(&db, &governor(), |_| {
-            let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let reply = replies[i].to_string();
+        let next = AtomicUsize::new(0);
+        let stats = pass(&db, &governor(), &mut Backoff::default(), local, |_| {
+            let reply = replies[next.fetch_add(1, Ordering::SeqCst)].to_string();
             async move { Ok(reply) }
         })
         .await
@@ -421,52 +549,99 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unavailable_ollama_leaves_snippets_unenriched_and_warns_once() {
+    async fn unavailable_ollama_leaves_snippets_unenriched_warns_once_and_backs_off() {
         let db = db_with(&["let a = b();", "fn c() {}"]).await;
-        let cause = "test: Ollama is not running (unavailable test)";
-        let calls = std::sync::atomic::AtomicU32::new(0);
-        let stats = pass(&db, &governor(), |_| {
-            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            async move { Err(cause.to_string()) }
+        let long = format!("test: Ollama is not running {}", "x".repeat(500));
+        let cause: String = long.chars().take(MAX_CAUSE_CHARS).collect();
+        let calls = AtomicU32::new(0);
+        let mut backoff = Backoff::default();
+        let stats = pass(&db, &governor(), &mut backoff, local, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let long = long.clone();
+            async move { Err(long) }
         })
         .await
         .unwrap();
-        assert_eq!(stats.unavailable.as_deref(), Some(cause));
+        assert_eq!(stats.unavailable.as_deref(), Some(cause.as_str()), "cut");
         assert_eq!(stats.enriched, 0);
-        assert_eq!(calls.into_inner(), 1, "stops at the first failure");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "stops at the first failure"
+        );
         assert!(all(&db).await.iter().all(|s| s.enriched_at.is_none()));
-        assert!(!warn_once(cause), "the pass already logged this cause");
-        // A later pass retries once Ollama answers.
+        assert!(!warn_once(&cause), "the pass already logged this cause");
+        assert_eq!(backoff.failures, 1);
+
+        // Backing off: the next pass calls nothing.
         let ok = r#"{"title":"Call b","description":"d","tags":["rust","calls"]}"#;
-        let stats = pass(&db, &governor(), |_| async { Ok(ok.to_string()) })
+        let stats = pass(&db, &governor(), &mut backoff, never_checked, never_asked)
             .await
             .unwrap();
+        assert!(stats.backing_off);
+        assert_eq!(stats.enriched, 0);
+
+        // Once the wait is over, a success resets the backoff.
+        backoff.until = Some(Instant::now());
+        let stats = pass(&db, &governor(), &mut backoff, local, |_| async {
+            Ok(ok.to_string())
+        })
+        .await
+        .unwrap();
         assert_eq!(stats.enriched, 2);
+        assert_eq!((backoff.failures, backoff.until), (0, None));
     }
 
     #[test]
-    fn refuses_non_loopback_urls() {
-        for ok in [
-            OLLAMA_CHAT_URL,
-            "http://localhost:11434/api/chat",
-            "http://[::1]:11434/api/chat",
-        ] {
+    fn backoff_doubles_from_two_minutes_up_to_an_hour() {
+        let minutes = |n| backoff_delay(n).as_secs() / 60;
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 7, 30].map(minutes),
+            [2, 4, 8, 16, 32, 60, 60, 60]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_not_confirmed_local_is_never_asked() {
+        let db = db_with(&["let a = b();"]).await;
+        let mut backoff = Backoff::default();
+        let stats = pass(
+            &db,
+            &governor(),
+            &mut backoff,
+            || async { Err("model m is an Ollama cloud model".to_string()) },
+            never_asked,
+        )
+        .await
+        .unwrap();
+        assert!(stats.unavailable.unwrap().contains("cloud"));
+        assert_eq!(backoff.failures, 1);
+        assert!(all(&db).await[0].enriched_at.is_none());
+    }
+
+    #[test]
+    fn refuses_non_loopback_urls_and_empty_or_cloud_models() {
+        for ok in [OLLAMA_URL, "http://127.0.0.2:11434", "http://[::1]:11434"] {
             assert!(OllamaClient::new(ok, "m").is_ok(), "{ok}");
         }
         for bad in [
-            "http://10.0.0.5:11434/api/chat",
-            "http://example.com/api/chat",
-            "http://127.0.0.1.evil.com/api/chat",
-            "http://localhost.evil.com/api/chat",
-            "https://ollama.com/api/chat",
+            "http://localhost:11434",
+            "http://10.0.0.5:11434",
+            "http://example.com",
+            "http://127.0.0.1.evil.com",
+            "https://127.0.0.1:11434",
+            "https://ollama.com",
             "file:///etc/passwd",
         ] {
             assert!(OllamaClient::new(bad, "m").is_err(), "{bad}");
         }
+        for model in ["", "  ", "gpt-oss:120b-cloud", "MyCloudAlias"] {
+            assert!(OllamaClient::new(OLLAMA_URL, model).is_err(), "{model:?}");
+        }
     }
 
-    /// The real client against a local fake Ollama: the reply, a missing
-    /// model, and nothing listening.
+    /// The real client against a local fake Ollama: the reply, an empty
+    /// reply, a missing model, and nothing listening.
     #[tokio::test]
     async fn client_reads_replies_and_reports_unavailable_causes() {
         use wiremock::matchers::{body_partial_json, method, path};
@@ -474,9 +649,17 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/chat"))
-            .and(body_partial_json(json!({"model": "qwen2.5-coder:7b"})))
+            .and(body_partial_json(json!({"model": "qwen2.5-coder:14b"})))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(json!({"message": {"content": "{}"}})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .and(body_partial_json(json!({"model": "empty"})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"message": {"content": ""}})),
             )
             .mount(&server)
             .await;
@@ -488,10 +671,12 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let url = format!("{}/api/chat", server.uri());
-        let client = OllamaClient::new(&url, "qwen2.5-coder:7b").unwrap();
+        let client = OllamaClient::new(&server.uri(), "qwen2.5-coder:14b").unwrap();
         assert_eq!(client.chat(json!({})).await.unwrap(), "{}");
-        let missing = OllamaClient::new(&url, "missing").unwrap();
+        let empty = OllamaClient::new(&server.uri(), "empty").unwrap();
+        let cause = empty.chat(json!({})).await.unwrap_err();
+        assert!(cause.contains("empty reply"), "{cause}");
+        let missing = OllamaClient::new(&server.uri(), "missing").unwrap();
         let cause = missing.chat(json!({})).await.unwrap_err();
         assert!(cause.contains("not found"), "{cause}");
         // A port nothing listens on (wiremock keeps dropped servers pooled).
@@ -500,8 +685,98 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let closed = OllamaClient::new(&format!("http://127.0.0.1:{port}/api/chat"), "m").unwrap();
+        let closed = OllamaClient::new(&format!("http://127.0.0.1:{port}"), "m").unwrap();
         let cause = closed.chat(json!({})).await.unwrap_err();
         assert!(cause.contains("not running"), "{cause}");
+    }
+
+    /// `/api/show` as Ollama 0.40 returns it: a local model has no
+    /// `remote_host` / `remote_model`; a cloud model or an alias of one does.
+    /// Errors and odd replies fail closed.
+    #[tokio::test]
+    async fn check_local_refuses_cloud_models_and_fails_closed() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let show = |model: &str, reply: ResponseTemplate| {
+            Mock::given(method("POST"))
+                .and(path("/api/show"))
+                .and(body_partial_json(json!({"model": model})))
+                .respond_with(reply)
+        };
+        let local_reply = json!({
+            "details": {"parent_model": "", "format": "gguf", "family": "llama"},
+            "capabilities": ["completion", "tools"],
+            "modified_at": "2025-07-27T12:10:38.76322394-04:00",
+        });
+        let remote_reply = json!({
+            "details": {"parent_model": "", "format": "", "family": ""},
+            "remote_host": "https://ollama.com:443",
+            "remote_model": "gpt-oss:120b",
+        });
+        let alias_reply = json!({"details": {"parent_model": "gpt-oss:120b-cloud"}});
+        for (model, reply) in [
+            (
+                "local",
+                ResponseTemplate::new(200).set_body_json(local_reply),
+            ),
+            (
+                "remote",
+                ResponseTemplate::new(200).set_body_json(remote_reply),
+            ),
+            (
+                "alias",
+                ResponseTemplate::new(200).set_body_json(alias_reply),
+            ),
+            (
+                "missing",
+                ResponseTemplate::new(404).set_body_json(json!({"error": "not found"})),
+            ),
+            (
+                "garbled",
+                ResponseTemplate::new(200).set_body_string("<html>"),
+            ),
+            ("list", ResponseTemplate::new(200).set_body_json(json!([]))),
+        ] {
+            show(model, reply).mount(&server).await;
+        }
+        let check = |model: &str| {
+            let client = OllamaClient::new(&server.uri(), model).unwrap();
+            async move { client.check_local().await }
+        };
+        assert_eq!(check("local").await, Ok(()));
+        for model in ["remote", "alias"] {
+            let cause = check(model).await.unwrap_err();
+            assert!(cause.contains("cloud model"), "{model}: {cause}");
+        }
+        for model in ["missing", "garbled", "list"] {
+            assert!(check(model).await.is_err(), "{model} fails closed");
+        }
+    }
+
+    /// A redirect is not followed: the snippet would go to another server.
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let elsewhere = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"message": {"content": "{}"}})),
+            )
+            .expect(0)
+            .mount(&elsewhere)
+            .await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/api/chat", elsewhere.uri())),
+            )
+            .mount(&server)
+            .await;
+        let client = OllamaClient::new(&server.uri(), "m").unwrap();
+        assert!(client.chat(json!({})).await.is_err());
+        elsewhere.verify().await;
     }
 }

@@ -687,7 +687,7 @@ pub struct RecordArgs {
     #[arg(
         long,
         env = "SCREENPIPE_SNIPPET_AI_MODEL",
-        default_value = "qwen2.5-coder:7b"
+        default_value = "qwen2.5-coder:14b"
     )]
     pub snippet_ai_model: String,
 
@@ -3072,7 +3072,7 @@ mod tests {
         let argv = ["screenpipe", "record"];
         assert_eq!(
             record_args(argv).to_recording_settings().snippet_ai_model,
-            "qwen2.5-coder:7b"
+            "qwen2.5-coder:14b"
         );
         let mut saved = screenpipe_config::RecordingSettings {
             snippet_ai_model: "saved:1b".into(),

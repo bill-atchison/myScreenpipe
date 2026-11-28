@@ -1138,7 +1138,7 @@ fn default_max_snapshot_width() -> u32 {
 }
 
 pub fn default_snippet_ai_model() -> String {
-    "qwen2.5-coder:7b".to_string()
+    "qwen2.5-coder:14b".to_string()
 }
 
 fn default_extraction_thread_priority() -> String {
@@ -1711,7 +1711,7 @@ mod tests {
         let legacy: RecordingSettings = serde_json::from_str("{}").unwrap();
         assert!(!legacy.enable_snippet_capture);
         assert!(!RecordingSettings::default().enable_snippet_capture);
-        assert_eq!(legacy.snippet_ai_model, "qwen2.5-coder:7b");
+        assert_eq!(legacy.snippet_ai_model, "qwen2.5-coder:14b");
         let model: RecordingSettings =
             serde_json::from_str(r#"{"snippetAiModel":"llama3.2:3b"}"#).unwrap();
         assert_eq!(model.snippet_ai_model, "llama3.2:3b");

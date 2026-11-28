@@ -354,18 +354,29 @@ cargo test -p screenpipe-engine --lib recall_eval -- --ignored --nocapture
 With snippet capture on (`--enable-snippet-capture`), the snippet worker gives
 each new snippet a title, a one-sentence description and 2 to 5 tags, using a
 **local** Ollama model. Nothing leaves the Mac: the worker only ever calls
-`http://127.0.0.1:11434/api/chat`, refuses any non-loopback address, ignores
-proxy settings and follows no redirects. No pipe and no cloud model is involved.
+Ollama at `http://127.0.0.1:11434` (`/api/show`, `/api/chat`), refuses any
+address that is not a loopback IP, ignores proxy settings and follows no
+redirects. No pipe is involved. Ollama cloud models are refused: a model whose
+name contains "cloud", or that `/api/show` marks with `remote_host` /
+`remote_model` (a `*-cloud` model or an alias built from one), is never asked,
+and neither is one `/api/show` cannot confirm.
 
-Set up once: install Ollama, then `ollama pull qwen2.5-coder:7b`. Pick another
-model with the `snippetAiModel` setting, `--snippet-ai-model <model>` or
-`SCREENPIPE_SNIPPET_AI_MODEL` (default `qwen2.5-coder:7b`). There is no Settings
-UI for it.
+Set up once: install Ollama, then `ollama pull qwen2.5-coder:14b`. To use another
+local model there is no Settings UI; set it one of these ways (restart the
+engine afterwards):
 
-While Ollama is not running or the model is not pulled, snippets stay untitled
-and are retried each minute; the log says why once per cause. Model output that
-is not valid JSON or looks like a secret is replaced by the title "Snippet" and
-the language as the only tag.
+- Desktop app: the `snippetAiModel` key in the settings store (`store.bin`,
+  beside `enableSnippetCapture`), e.g. `"snippetAiModel": "llama3.2:3b"`.
+  Quit the app first; a store encrypted at rest cannot be edited by hand.
+- `screenpipe` CLI engine: `screenpipe record --snippet-ai-model llama3.2:3b`,
+  or `SCREENPIPE_SNIPPET_AI_MODEL=llama3.2:3b`. Either wins over the saved
+  value.
+
+While Ollama is not running, the model is not pulled or not local, or a reply is
+empty, snippets stay untitled and enrichment waits 2, 4, 8 ... minutes (at most
+an hour) before trying again; the log says why once per cause. Model output
+that is not valid JSON or looks like a secret is replaced by the title "Snippet"
+and the language as the only tag.
 
 ## Change log: upstream files touched
 
