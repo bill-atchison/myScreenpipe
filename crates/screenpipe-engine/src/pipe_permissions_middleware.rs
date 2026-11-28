@@ -609,7 +609,9 @@ mod tests {
                 .unwrap()
         };
         for make in [&via_query as &dyn Fn(&str) -> Request<Body>, &via_cookie] {
-            // Cloud-route block.
+            // Cloud-route block, on its own (the pipe's allowlist would also
+            // refuse this route) and through the full check.
+            assert!(pipe_cloud_route_refusal(&make("/v1/chat/completions")).is_some());
             assert!(check_pipe_request(&registry, &make("/v1/chat/completions")).is_err());
             // The pipe's own deny rule.
             let denied = check_pipe_request(&registry, &make("/search?q=x"));
