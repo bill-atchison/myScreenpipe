@@ -229,6 +229,37 @@ const OPERATORS: &[&str] = &[
     "=>", "->", "::", ":=", "==", "!=", "&&", "||", "+=", "-=", "</", "/>", "<<", ">>", "|>",
 ];
 
+/// Clarion statements that start a line. Common English words count only in
+/// upper case (as Clarion is usually written); the rest in any case.
+const CLARION_UPPER: &[&str] = &[
+    "IF", "ELSE", "END", "CASE", "OF", "LOOP", "DO", "RETURN", "SET", "NEXT", "PREVIOUS", "OPEN",
+    "CLOSE", "GET", "PUT", "ADD", "CLEAR", "BREAK", "CYCLE", "EXIT", "MAP", "CODE", "DISPLAY",
+    "SELECT", "POST", "FREE", "MESSAGE",
+];
+const CLARION_ANY_CASE: &[&str] = &["elsif", "orof", "procedure", "routine", "accept", "member"];
+
+/// A prefixed field such as `CSX:Date` or `Loc:Total`.
+static CLARION_FIELD: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\b[A-Za-z][A-Za-z0-9]{0,15}:[A-Za-z_][A-Za-z0-9_]*\b").unwrap());
+
+/// One line of Clarion: a statement keyword, `|` line continuation, a `!`
+/// comment, or a prefixed field in an assignment or comparison.
+fn clarion_line(t: &str) -> bool {
+    let first = t
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .unwrap_or("");
+    CLARION_UPPER.contains(&first)
+        || CLARION_ANY_CASE.contains(&first.to_ascii_lowercase().as_str())
+        // Not a markdown table row, which also ends in ` |`.
+        || (t.ends_with(" |") && !t.starts_with('|'))
+        || (t.starts_with('!') && t.len() > 2)
+        || (CLARION_FIELD.is_match(t)
+            && [" = ", " <> ", " += ", " -= ", " >= ", " <= "]
+                .iter()
+                .any(|op| t.contains(op)))
+}
+
 /// A credential written out: a quoted literal assigned to a secret-named key,
 /// an env-style secret assignment, or a bearer token.
 static SECRET_ASSIGNMENTS: Lazy<[Regex; 4]> = Lazy::new(|| {
@@ -378,6 +409,7 @@ fn code_line(line: &str) -> bool {
         || ASSIGNMENT.is_match(t)
         || shell_line(t)
         || SQL.is_match(t)
+        || clarion_line(t)
 }
 
 /// Copied text that is code: not prose, not a single token (URLs, emails,
@@ -475,6 +507,18 @@ fn content_language(text: &str) -> Option<&'static str> {
     }
     if SQL.is_match(t) {
         return Some("sql");
+    }
+    // Two Clarion lines, at least one with a prefixed field or a keyword only
+    // Clarion uses, beat the generic guesses below.
+    let clarion_lines = t.lines().filter(|l| clarion_line(l.trim())).count();
+    if clarion_lines >= 2
+        && (CLARION_FIELD.is_match(t)
+            || t.lines().any(|l| {
+                let w = l.trim_start().split_whitespace().next().unwrap_or("");
+                CLARION_ANY_CASE.contains(&w.to_ascii_lowercase().as_str())
+            }))
+    {
+        return Some("clarion");
     }
     if line_starts("#include") {
         return Some(if has("std::") || has("namespace ") || has("class ") {
@@ -736,6 +780,10 @@ mod tests {
         "interface Login {\n  user: string;\n  password: string;\n}",
         "import os\napi_key = os.environ[\"X\"]",
         "const password = bcrypt.hash(pw);",
+        // Clarion: the copy that was missed on the Mac, and a procedure.
+        "     IF CSX:Date <> TRX:Date |\n          OR CSX:Register <> TRX:Register |\n       THEN\n",
+        "CalcTotal PROCEDURE\n  CODE\n  LOOP\n    NEXT(TRX:File)\n    IF ERRORCODE() THEN BREAK.\n    Loc:Total += TRX:Amount\n  END",
+        "! skip voided lines\nIF TRX:Void = 1 THEN CYCLE.",
     ];
 
     const NOT_CODE: &[&str] = &[
@@ -752,6 +800,10 @@ mod tests {
         "The quick brown fox jumps over the lazy dog.\nIt was a sunny day.\nWe went home.",
         "If you want, we can go for a walk later.",
         "Select the best option from the list",
+        // Prose and tables that share Clarion's shapes.
+        "Note: the build is green.\nRe: Monday's meeting, see below.\nThanks!",
+        "| Store | Total |\n| --- | --- |\n| 1234 | 56 |",
+        "If you have a minute today\nOf course, no rush at all.\nEnd of the week works too.",
         // Code that carries a secret.
         "export OPENAI_API_KEY=sk-proj-4f9aB2cD8eF1gH7iJ3kL6mN0pQ5rS9tU",
         "const client = new Client({\n  apiKey: \"a8f3k2j9d0s7l1q4w6e8r2t5\",\n});",
@@ -808,6 +860,13 @@ mod tests {
             Some("typescript")
         );
         assert_eq!(g("plain words here", None, Some("Slack")), None);
+        for clarion in &CODE[16..19] {
+            assert_eq!(
+                g(clarion, None, Some("Parallels Desktop")).as_deref(),
+                Some("clarion"),
+                "{clarion:?}"
+            );
+        }
     }
 
     fn governor() -> Arc<ResourceGovernor> {
