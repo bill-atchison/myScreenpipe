@@ -57,7 +57,10 @@ Workflow-task pipes run on the Workflows AI choice, which is checked the same
 way. A pipe's token is refused on the local routes that forward to Screenpipe
 Cloud or a chat preset (`PIPE_CLOUD_ROUTES` in
 `crates/screenpipe-engine/src/pipe_permissions_middleware.rs`), and Pi gets the
-cloud sign-in token only for a Screenpipe Cloud run.
+cloud sign-in token only for a Screenpipe Cloud run. Every other pipe run uses
+its own Pi config, `~/.screenpipe/pi-config-pipes/<pipe>`: a copy of
+`pi-config` without the Screenpipe Cloud provider or its sign-in, rebuilt on
+each run. The app chat keeps using `pi-config` unchanged.
 
 The app chat and other non-pipe AI features are not covered by this rule.
 
