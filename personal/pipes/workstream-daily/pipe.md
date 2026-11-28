@@ -5,7 +5,6 @@ effort: low
 preset:
 - codex
 - claude code
-- screenpipe-cloud
 timeout: 600
 icon: 🧵
 title: Workstream (daily)
