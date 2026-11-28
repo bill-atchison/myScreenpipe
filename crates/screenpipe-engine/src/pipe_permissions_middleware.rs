@@ -62,6 +62,60 @@ fn extract_pipe_token(req: &Request<Body>) -> Option<String> {
     }
 }
 
+/// Local routes that forward to Screenpipe Cloud or to a chat preset that may
+/// be remote. Personal-fork rule (PERSONAL.md, "Pipes run only on Codex or a
+/// local model"): a pipe may never reach them, whatever its `permissions`.
+const PIPE_CLOUD_ROUTES: &[&str] = &[
+    "/v1/chat/completions",     // cloud_proxy → api.screenpipe.com
+    "/v1/web-search",           // web_search → api.screenpipe.com
+    "/v1/local",                // local_chat → the user's default chat preset
+    "/v1/audio/transcriptions", // engine override can pick a cloud engine
+    "/audio/retranscribe",      // same
+    "/data-sync",               // data_sync_proxy → cloud
+    "/sync",                    // cloud sync push/pull
+    "/pipes/store",             // pipe store (cloud)
+    "/cloud-agents",            // cloud agent connections
+];
+
+fn is_pipe_cloud_route(path: &str) -> bool {
+    let path = path.trim_end_matches('/').to_ascii_lowercase();
+    PIPE_CLOUD_ROUTES.iter().any(|route| {
+        path == *route
+            || path
+                .strip_prefix(route)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// Any bearer that looks like a pipe token, registered or not: an unknown
+/// token is otherwise treated as a user request.
+fn carries_pipe_token(req: &Request<Body>) -> bool {
+    req.headers()
+        .get_all("authorization")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| {
+            value
+                .split_whitespace()
+                .last()
+                .is_some_and(|token| token.starts_with("sp_pipe_"))
+        })
+}
+
+fn pipe_cloud_route_refusal(req: &Request<Body>) -> Option<Response> {
+    (carries_pipe_token(req) && is_pipe_cloud_route(req.uri().path())).then(|| {
+        (
+            StatusCode::FORBIDDEN,
+            format!(
+                "pipes may not call {}: it forwards to Screenpipe Cloud or a chat \
+                 preset. Pipes run only on Codex or a local model.",
+                req.uri().path()
+            ),
+        )
+            .into_response()
+    })
+}
+
 /// Middleware that validates pipe tokens and enforces endpoint permissions.
 ///
 /// Uses `PipePermissions::is_endpoint_allowed()` which evaluates:
@@ -71,6 +125,9 @@ pub async fn pipe_permissions_layer(
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
+    if let Some(refusal) = pipe_cloud_route_refusal(&req) {
+        return refusal;
+    }
     let token = extract_pipe_token(&req);
 
     if let Some(ref token) = token {
@@ -419,6 +476,56 @@ mod tests {
             );
             assert_eq!(permits.available_permits(), 1);
         }
+    }
+
+    #[test]
+    fn pipe_tokens_never_reach_cloud_forwarding_routes() {
+        for path in [
+            "/v1/chat/completions",
+            "/v1/chat/completions/",
+            "/V1/Chat/Completions",
+            "/v1/web-search",
+            "/v1/local/chat/completions",
+            "/v1/audio/transcriptions",
+            "/audio/retranscribe",
+            "/data-sync/search",
+            "/sync/pipes/push",
+            "/pipes/store/publish",
+            "/cloud-agents/codex/connect",
+        ] {
+            assert!(
+                pipe_cloud_route_refusal(&request(Method::POST, path)).is_some(),
+                "{path}"
+            );
+            // An unregistered or oddly-cased bearer still counts as a pipe.
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header("authorization", "bearer sp_pipe_unknown")
+                .body(Body::empty())
+                .unwrap();
+            assert!(pipe_cloud_route_refusal(&req).is_some(), "{path}");
+        }
+        for path in [
+            "/search",
+            "/meetings/1",
+            "/pipes/x/run",
+            "/synced",
+            "/v1/localx",
+        ] {
+            assert!(
+                pipe_cloud_route_refusal(&request(Method::GET, path)).is_none(),
+                "{path}"
+            );
+        }
+        // The app itself (no pipe token) keeps these routes.
+        let owner = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header("authorization", "Bearer local-api-key")
+            .body(Body::empty())
+            .unwrap();
+        assert!(pipe_cloud_route_refusal(&owner).is_none());
     }
 
     #[tokio::test(start_paused = true)]
