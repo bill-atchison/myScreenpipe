@@ -58,11 +58,24 @@ way. A pipe's token is refused on the local routes that forward to Screenpipe
 Cloud or a chat preset (`PIPE_CLOUD_ROUTES` in
 `crates/screenpipe-engine/src/pipe_permissions_middleware.rs`), and Pi gets the
 cloud sign-in token only for a Screenpipe Cloud run. Every other pipe run uses
-its own Pi config, `~/.screenpipe/pi-config-pipes/<pipe>`: a copy of
-`pi-config` without the Screenpipe Cloud provider or its sign-in, rebuilt on
-each run. The app chat keeps using `pi-config` unchanged.
+its own Pi config, `~/.screenpipe/pi-config-pipes/<pipe>`, rebuilt on each
+run. It holds only the one provider that run uses, no stored sign-ins, and
+your Pi settings, packages and sessions. Provider API keys inherited from the
+app's environment (Anthropic, OpenAI, OpenRouter and the rest) are removed. The app chat keeps using `pi-config` unchanged.
 
-The app chat and other non-pipe AI features are not covered by this rule.
+What this covers, and what it does not:
+
+- It covers every model and route that screenpipe itself chooses for a pipe:
+  the AI preset, its fallbacks, the Workflows AI choice, and the local API
+  routes a pipe token can call.
+- A pipe agent that has a shell runs as you. It could still reach the network
+  directly, or read your local API key from disk, and screenpipe cannot stop
+  that.
+- Connections (Slack, Notion and so on) send a pipe's output to those services.
+  That is what they are for.
+- Codex uses your own `~/.codex/config.toml`, and any `OPENAI_BASE_URL` set in
+  the app's environment.
+- The app chat and other non-pipe AI features are not covered.
 
 ## First run
 
