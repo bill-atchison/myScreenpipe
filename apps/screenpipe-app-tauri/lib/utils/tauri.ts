@@ -3905,6 +3905,11 @@ enableSemanticSearch?: boolean;
  */
 enableSnippetCapture?: boolean;
 /**
+ * Local Ollama model that titles and tags saved snippets. Only the
+ * loopback Ollama is ever called.
+ */
+snippetAiModel?: string;
+/**
  * Legacy timeline gate retained for managed deployments and compatibility.
  * Consumer installs migrate visibility to sidebarNavLayout. Screenshot
  * capture controls cache work through `timeline_cache_disabled`.
