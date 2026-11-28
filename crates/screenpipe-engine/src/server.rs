@@ -1707,34 +1707,10 @@ impl SCServer {
                             //    an active short-lived pipe token)
                             // 2. screenpipe_auth=<token> cookie (img src, WebSocket)
                             // 3. ?token=<token> query param (fallback)
-                            let header_token = req
-                                .headers()
-                                .get(axum::http::header::AUTHORIZATION)
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|v| v.strip_prefix("Bearer "))
-                                .map(|s| s.to_string());
-
-                            let cookie_token = req
-                                .headers()
-                                .get(axum::http::header::COOKIE)
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|cookies| {
-                                    cookies.split(';')
-                                        .map(|c| c.trim())
-                                        .find_map(|c| c.strip_prefix("screenpipe_auth="))
-                                        .map(|s| s.to_string())
-                                });
-
-                            let query_token = req
-                                .uri()
-                                .query()
-                                .and_then(|q| {
-                                    q.split('&')
-                                        .find_map(|pair| pair.strip_prefix("token="))
-                                        .map(|s| s.to_string())
-                                });
-
-                            let token = header_token.or(cookie_token).or(query_token);
+                            // Shared with the pipe permissions layer, so pipe
+                            // checks see exactly the token accepted here.
+                            let token =
+                                crate::pipe_permissions_middleware::request_auth_token(&req);
                             let authorized = is_api_auth_token_authorized(
                                 auth_key.as_deref(),
                                 &pipe_permissions,

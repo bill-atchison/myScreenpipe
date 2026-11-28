@@ -51,26 +51,55 @@ impl PipeTokenRegistry for DashMapTokenRegistry {
     }
 }
 
-/// Extract a pipe token from the Authorization header.
+/// The token the API auth layer authorizes, read from the same sources in the
+/// same order: `Authorization: Bearer`, the `screenpipe_auth` cookie, then
+/// `?token=`. Shared with server.rs so pipe checks see what auth accepted.
+pub(crate) fn request_auth_token(req: &Request<Body>) -> Option<String> {
+    req.headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_string)
+        .or_else(|| cookie_token(req))
+        .or_else(|| query_token(req))
+}
+
+fn cookie_token(req: &Request<Body>) -> Option<String> {
+    req.headers()
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|cookies| cookies.split(';'))
+        .find_map(|c| {
+            c.trim()
+                .strip_prefix("screenpipe_auth=")
+                .map(str::to_string)
+        })
+}
+
+fn query_token(req: &Request<Body>) -> Option<String> {
+    req.uri()
+        .query()?
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("token=").map(str::to_string))
+}
+
+/// The pipe token auth will authorize for this request, if it is one.
 fn extract_pipe_token(req: &Request<Body>) -> Option<String> {
-    let auth = req.headers().get("authorization")?.to_str().ok()?;
-    let token = auth.strip_prefix("Bearer ")?;
-    if token.starts_with("sp_pipe_") {
-        Some(token.to_string())
-    } else {
-        None
-    }
+    request_auth_token(req).filter(|token| token.starts_with("sp_pipe_"))
 }
 
 /// Local routes that forward to Screenpipe Cloud or to a chat preset that may
 /// be remote. Personal-fork rule (PERSONAL.md, "Pipes run only on Codex or a
 /// local model"): a pipe may never reach them, whatever its `permissions`.
+/// Matched by path segment, prefix included; `*` is any one segment.
 const PIPE_CLOUD_ROUTES: &[&str] = &[
     "/v1/chat/completions",     // cloud_proxy → api.screenpipe.com
     "/v1/web-search",           // web_search → api.screenpipe.com
     "/v1/local",                // local_chat → the user's default chat preset
     "/v1/audio/transcriptions", // engine override can pick a cloud engine
     "/audio/retranscribe",      // same
+    "/meetings/*/retranscribe", // same
     "/data-sync",               // data_sync_proxy → cloud
     "/sync",                    // cloud sync push/pull
     "/pipes/store",             // pipe store (cloud)
@@ -78,28 +107,29 @@ const PIPE_CLOUD_ROUTES: &[&str] = &[
 ];
 
 fn is_pipe_cloud_route(path: &str) -> bool {
-    let path = path.trim_end_matches('/').to_ascii_lowercase();
+    let path = path.to_ascii_lowercase();
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     PIPE_CLOUD_ROUTES.iter().any(|route| {
-        path == *route
-            || path
-                .strip_prefix(route)
-                .is_some_and(|rest| rest.starts_with('/'))
+        let route: Vec<&str> = route.split('/').filter(|s| !s.is_empty()).collect();
+        route.len() <= segments.len()
+            && route
+                .iter()
+                .zip(&segments)
+                .all(|(want, got)| *want == "*" || want == got)
     })
 }
 
-/// Any bearer that looks like a pipe token, registered or not: an unknown
-/// token is otherwise treated as a user request.
+/// A pipe token in any place auth reads one (any-case bearer, cookie, query),
+/// registered or not: an unknown token is otherwise treated as a user request.
 fn carries_pipe_token(req: &Request<Body>) -> bool {
+    let is_pipe = |token: &str| token.starts_with("sp_pipe_");
     req.headers()
-        .get_all("authorization")
+        .get_all(axum::http::header::AUTHORIZATION)
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .any(|value| {
-            value
-                .split_whitespace()
-                .last()
-                .is_some_and(|token| token.starts_with("sp_pipe_"))
-        })
+        .any(|value| value.split_whitespace().last().is_some_and(is_pipe))
+        || cookie_token(req).is_some_and(|t| is_pipe(&t))
+        || query_token(req).is_some_and(|t| is_pipe(&t))
 }
 
 fn pipe_cloud_route_refusal(req: &Request<Body>) -> Option<Response> {
@@ -116,6 +146,52 @@ fn pipe_cloud_route_refusal(req: &Request<Body>) -> Option<Response> {
     })
 }
 
+/// Apply the pipe's own permissions. `Ok(Some)` carries them for the handler,
+/// `Ok(None)` is a user/app request (or an unregistered token).
+fn check_pipe_request(
+    registry: &DashMap<String, Arc<PipePermissions>>,
+    req: &Request<Body>,
+) -> Result<Option<Arc<PipePermissions>>, Response> {
+    if let Some(refusal) = pipe_cloud_route_refusal(req) {
+        return Err(refusal);
+    }
+    let Some(token) = extract_pipe_token(req) else {
+        // No token = user/app request — no restrictions (backwards compatible)
+        return Ok(None);
+    };
+    // Token not in registry — likely hallucinated by the model. Treat as a
+    // regular user request instead of hard-rejecting, so pipes don't break
+    // from stale session history.
+    let Some(perms) = registry.get(&token).map(|entry| entry.value().clone()) else {
+        return Ok(None);
+    };
+    let method = req.method().as_str();
+    let path = req.uri().path();
+
+    // Single check: is this endpoint allowed for this pipe?
+    if !perms.is_endpoint_allowed(method, path) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "pipe \"{}\" is not permitted to call {} {} — \
+                 configure `permissions` in pipe.md frontmatter to grant access",
+                perms.pipe_name, method, path,
+            ),
+        )
+            .into_response());
+    }
+
+    // Also check content-type-based restrictions on audio endpoints
+    if path.starts_with("/speakers") && !perms.is_content_type_allowed("audio") {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "audio/speaker access is not permitted for this pipe",
+        )
+            .into_response());
+    }
+    Ok(Some(perms))
+}
+
 /// Middleware that validates pipe tokens and enforces endpoint permissions.
 ///
 /// Uses `PipePermissions::is_endpoint_allowed()` which evaluates:
@@ -125,54 +201,16 @@ pub async fn pipe_permissions_layer(
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
-    if let Some(refusal) = pipe_cloud_route_refusal(&req) {
-        return refusal;
-    }
-    let token = extract_pipe_token(&req);
-
-    if let Some(ref token) = token {
-        // Look up permissions for this token
-        match state.pipe_permissions.get(token) {
-            Some(entry) => {
-                let perms = entry.value().clone();
-                let method = req.method().as_str().to_string();
-                let path = req.uri().path().to_string();
-
-                // Single check: is this endpoint allowed for this pipe?
-                if !perms.is_endpoint_allowed(&method, &path) {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        format!(
-                            "pipe \"{}\" is not permitted to call {} {} — \
-                             configure `permissions` in pipe.md frontmatter to grant access",
-                            perms.pipe_name, method, path,
-                        ),
-                    )
-                        .into_response();
-                }
-
-                // Also check content-type-based restrictions on audio endpoints
-                if path.starts_with("/speakers") && !perms.is_content_type_allowed("audio") {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        "audio/speaker access is not permitted for this pipe",
-                    )
-                        .into_response();
-                }
-
+    match check_pipe_request(&state.pipe_permissions, &req) {
+        Err(refusal) => refusal,
+        Ok(perms) => {
+            if let Some(perms) = perms {
                 // Store permissions in request extensions for handlers to use
                 req.extensions_mut().insert(perms);
             }
-            None => {
-                // Token not in registry — likely hallucinated by the model.
-                // Treat as a regular user request (no restrictions) instead of
-                // hard-rejecting, so pipes don't break from stale session history.
-            }
+            next.run(req).await
         }
     }
-
-    // No token = user/app request — no restrictions (backwards compatible)
-    next.run(req).await
 }
 
 /// Helper to extract pipe permissions from request extensions.
@@ -518,6 +556,21 @@ mod tests {
                 "{path}"
             );
         }
+        // Segment match: a meeting's retranscribe is blocked, its reads are not.
+        assert!(
+            pipe_cloud_route_refusal(&request(Method::POST, "/meetings/42/retranscribe")).is_some()
+        );
+        for path in [
+            "/meetings",
+            "/meetings/42",
+            "/meetings/42/notes",
+            "/meetings/retranscribe",
+        ] {
+            assert!(
+                pipe_cloud_route_refusal(&request(Method::GET, path)).is_none(),
+                "{path}"
+            );
+        }
         // The app itself (no pipe token) keeps these routes.
         let owner = Request::builder()
             .method(Method::POST)
@@ -526,6 +579,53 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert!(pipe_cloud_route_refusal(&owner).is_none());
+    }
+
+    fn bare(path: &str) -> axum::http::request::Builder {
+        Request::builder().method(Method::GET).uri(path)
+    }
+
+    #[test]
+    fn pipe_tokens_in_cookie_or_query_get_the_same_checks() {
+        use screenpipe_core::pipes::permissions::PermissionRule;
+        let registry = DashMap::new();
+        let mut perms = (*permissions()).clone();
+        perms.deny_rules.push(PermissionRule::Api {
+            method: "GET".into(),
+            path: "/search".into(),
+        });
+        registry.insert("sp_pipe_test".to_string(), Arc::new(perms));
+
+        let via_query = |path: &str| {
+            let sep = if path.contains('?') { '&' } else { '?' };
+            bare(&format!("{path}{sep}token=sp_pipe_test"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let via_cookie = |path: &str| {
+            bare(path)
+                .header("cookie", "theme=dark; screenpipe_auth=sp_pipe_test")
+                .body(Body::empty())
+                .unwrap()
+        };
+        for make in [&via_query as &dyn Fn(&str) -> Request<Body>, &via_cookie] {
+            // Cloud-route block.
+            assert!(check_pipe_request(&registry, &make("/v1/chat/completions")).is_err());
+            // The pipe's own deny rule.
+            let denied = check_pipe_request(&registry, &make("/search?q=x"));
+            assert!(denied.is_err(), "deny rule skipped");
+            // An allowed route still carries the pipe's permissions.
+            let allowed = check_pipe_request(&registry, &make("/meetings"))
+                .ok()
+                .flatten();
+            assert_eq!(allowed.unwrap().pipe_name, "workflow-review");
+        }
+        // The owner's key in the header wins, as in the auth layer.
+        let owner = bare("/search?token=sp_pipe_test")
+            .header("authorization", "Bearer owner-key")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(request_auth_token(&owner).as_deref(), Some("owner-key"));
     }
 
     #[tokio::test(start_paused = true)]
