@@ -34,6 +34,26 @@ one variable changes the following:
 - It does not change how the app calls hosted services. Without the flag, the
   build behaves exactly as upstream.
 
+## Pipes run only on Codex or a local model
+
+Every pipe, built-in or yours, runs only on:
+
+- **Codex**: an ACP preset whose agent is `codex` or `codex-acp`, not routed
+  through Screenpipe Cloud; or
+- **a local model**: an Ollama or custom preset whose URL host is `127.0.0.1`,
+  `::1` or `localhost`, and whose model name does not contain `cloud`.
+
+Screenpipe Cloud and every other remote provider (OpenAI or ChatGPT sign-in,
+Anthropic, cloud agents, running in an existing chat) are refused. A refused
+preset in a pipe's fallback chain or `*` is skipped with one warning. If no
+allowed preset is left, the run fails with an error that says why; nothing is
+sent. This applies to every build of this fork, flagged or not, and has no
+setting to turn it off. Code: `pipe_target_refusal` in
+`crates/screenpipe-core/src/pipes/mod.rs`. To allow another remote provider as
+Codex, add it to `PIPE_REMOTE_PROVIDERS` there.
+
+The app chat and other non-pipe AI features are not covered by this rule.
+
 ## First run
 
 1. Sign in with a free Screenpipe account.
@@ -372,6 +392,7 @@ Keep this list complete so upstream merges stay easy to review.
 | `crates/screenpipe-engine/Cargo.toml` | `screenpipe-embed` dependency |
 | `crates/screenpipe-config/src/recording.rs` | `enable_semantic_search` setting (`enableSemanticSearch`, default off) and test |
 | `crates/screenpipe-db/src/db/mod.rs` | `mod embeddings;` and its re-exports |
+| `crates/screenpipe-core/src/pipes/mod.rs` | `pipe_target_refusal` guard on every pipe run; manual background runs walk the fallback chain; scheduler resolution returns a `Result`; tests |
 | `crates/screenpipe-db/src/lib.rs` | re-export the embedding types and `EMBEDDING_DIMS` |
 | `apps/screenpipe-app-tauri/src-tauri/src/server_core.rs` | spawn the embedding worker when enabled (+6 lines) |
 | `apps/screenpipe-app-tauri/components/settings/recording-settings.tsx` | Semantic search switch, search index entry, restart-required entry (+23 lines) |

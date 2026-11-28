@@ -2253,6 +2253,94 @@ fn prepare_preset_for_run(config: &PipeConfig, preset: &mut ResolvedPreset) {
     }
 }
 
+/// Pipe providers (as `resolve_preset` maps them) that run a model on this
+/// machine; each must also point at a loopback host.
+const PIPE_LOCAL_PROVIDERS: &[&str] = &["ollama", "custom"];
+/// Remote pipe providers the owner allows as Codex, without a loopback check.
+/// Empty until the owner decides whether `openai-chatgpt` counts as Codex.
+const PIPE_REMOTE_PROVIDERS: &[&str] = &[];
+
+/// Personal-fork rule (PERSONAL.md, "Pipes run only on Codex or a local
+/// model"): a pipe may send what it reads only to Codex over ACP, or to an
+/// Ollama/custom endpoint on loopback (127.0.0.1, ::1 or `localhost`).
+/// Everything else, Screenpipe Cloud included, is refused. Enforced
+/// unconditionally: the only personal-build marker is a compile-time env var
+/// read by src-tauri, and a privacy guard must not vanish in an unflagged or
+/// stale-cached build.
+///
+/// Returns why the target is refused, or `None` when the pipe may run on it.
+fn pipe_target_refusal(
+    agent: &str,
+    provider: Option<&str>,
+    url: Option<&str>,
+    model: &str,
+    executor_config: Option<&serde_json::Value>,
+) -> Option<String> {
+    if agent == "acp" {
+        let field = |key: &str| executor_config.and_then(|config| config.get(key));
+        let id = field("id").and_then(|v| v.as_str()).unwrap_or("");
+        if !matches!(id, "codex" | "codex-acp") {
+            return Some(format!("ACP agent '{id}' is not Codex"));
+        }
+        if field("useScreenpipeCloud").and_then(|v| v.as_bool()) == Some(true) {
+            return Some("Codex is set to route through Screenpipe Cloud".to_string());
+        }
+        return None;
+    }
+    let known = [
+        "pi",
+        "cloud-agent",
+        CHAT_DESTINATION_EXECUTOR,
+        workflow_mastra::AGENT,
+    ];
+    // Test doubles register under their own names; release builds have none.
+    if cfg!(test) && !known.contains(&agent) {
+        return None;
+    }
+    if agent != "pi" && agent != workflow_mastra::AGENT {
+        return Some(format!("executor '{agent}' does not run on a local model"));
+    }
+    let provider_name = provider.unwrap_or("none");
+    if PIPE_REMOTE_PROVIDERS.contains(&provider_name) {
+        return None;
+    }
+    if !PIPE_LOCAL_PROVIDERS.contains(&provider_name) {
+        return Some(format!("provider '{provider_name}' is not a local model"));
+    }
+    if model.to_ascii_lowercase().contains("cloud") {
+        return Some(format!("model '{model}' is an Ollama cloud model"));
+    }
+    let loopback = url
+        .and_then(|url| reqwest::Url::parse(url).ok())
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+    if !loopback {
+        return Some(format!(
+            "URL '{}' is not loopback (127.0.0.1, ::1 or localhost)",
+            url.unwrap_or("none")
+        ));
+    }
+    None
+}
+
+fn pipe_target_message(model: &str, reason: &str) -> String {
+    format!(
+        "refusing to run on '{model}': {reason}. Pipes may only run on \
+         Codex (ACP) or a local Ollama/custom model on 127.0.0.1, ::1 or localhost."
+    )
+}
+
+fn pipe_target_error(pipe: &str, model: &str, reason: &str) -> anyhow::Error {
+    anyhow!("pipe '{pipe}': {}", pipe_target_message(model, reason))
+}
+
 /// Resolve the first usable configured preset at or after `floor`.
 ///
 /// Preset IDs can outlive the settings entry they referenced (for example,
@@ -2264,23 +2352,41 @@ fn resolve_configured_preset(
     registry: &preset_fallback::PresetFallbackRegistry,
     preset_ids: &[String],
     floor: usize,
+    pipe_agent: &str,
 ) -> Option<ResolvedPresetChoice> {
     let max_attempts = preset_ids.len().min(preset_fallback::MAX_FALLBACK_DEPTH);
     let mut search_floor = floor;
 
     while search_floor < max_attempts {
         let (preset_id, index) = registry.pick_preset_with_floor(preset_ids, search_floor)?;
-        if let Some(preset) = resolve_preset(pipes_dir, preset_id) {
-            return Some(ResolvedPresetChoice {
-                id: preset_id.to_string(),
-                index,
-                preset,
-            });
+        match resolve_preset(pipes_dir, preset_id) {
+            Some(preset) => {
+                let agent = preset.executor.as_deref().unwrap_or(pipe_agent);
+                match pipe_target_refusal(
+                    agent,
+                    preset.provider.as_deref(),
+                    preset.url.as_deref(),
+                    &preset.model,
+                    preset.executor_config.as_ref(),
+                ) {
+                    None => {
+                        return Some(ResolvedPresetChoice {
+                            id: preset_id.to_string(),
+                            index,
+                            preset,
+                        })
+                    }
+                    Some(reason) => warn!(
+                        "skipping preset '{}' for pipes: {}; trying the next fallback slot",
+                        preset_id, reason
+                    ),
+                }
+            }
+            None => warn!(
+                "configured preset '{}' no longer exists; trying the next fallback slot",
+                preset_id
+            ),
         }
-        warn!(
-            "configured preset '{}' no longer exists; trying the next fallback slot",
-            preset_id
-        );
         search_floor = index + 1;
     }
 
@@ -4230,7 +4336,25 @@ impl PipeManager {
                 Some(cloud.executor_config),
             )
         } else if let Some(preset_id) = config.preset.first() {
-            match resolve_preset(&self.pipes_dir, preset_id) {
+            // Walk the fallback chain like scheduled runs do, so a refused
+            // first preset (pipe_target_refusal) falls to the next slot.
+            let resolved = if is_enterprise_managed(&config) {
+                resolve_preset(&self.pipes_dir, preset_id)
+            } else {
+                resolve_configured_preset(
+                    &self.pipes_dir,
+                    &self.fallback_registry,
+                    &effective_preset_ids(&self.pipes_dir, &config),
+                    0,
+                    &config.agent,
+                )
+                .map(|choice| {
+                    let mut preset = choice.preset;
+                    prepare_preset_for_run(&config, &mut preset);
+                    preset
+                })
+            };
+            match resolved {
                 Some(resolved) => (
                     resolved.model,
                     resolved.provider,
@@ -4283,6 +4407,18 @@ impl PipeManager {
                 ),
             }
         };
+
+        if let Some(reason) = pipe_target_refusal(
+            &run_agent,
+            run_provider.as_deref(),
+            run_provider_url.as_deref(),
+            &run_model,
+            run_executor_config.as_ref(),
+        ) {
+            remove_pid_file(&self.pipes_dir, name);
+            self.running.lock().await.remove(name);
+            return Err(pipe_target_error(name, &run_model, &reason));
+        }
 
         let executor = match self.executors.get(&run_agent) {
             Some(executor) if executor.is_available() => executor.clone(),
@@ -4909,6 +5045,7 @@ impl PipeManager {
                         &self.fallback_registry,
                         &preset_ids,
                         retry_depth,
+                        &config.agent,
                     )
                 };
 
@@ -4952,7 +5089,7 @@ impl PipeManager {
                             format!("available presets: {}", available.join(", "))
                         };
                         let error = anyhow!(
-                            "pipe '{}': none of the configured presets from fallback slot {} onward exist in settings — {}. \
+                            "pipe '{}': none of the configured presets from fallback slot {} onward exist in settings or are allowed for pipes (Codex ACP or a loopback local model) — {}. \
                              Set one of those in the pipe's `preset:` field or create the missing preset.",
                             name,
                             retry_depth + 1,
@@ -5001,6 +5138,18 @@ impl PipeManager {
                     }
                 }
             };
+
+            if let Some(reason) = pipe_target_refusal(
+                &run_agent,
+                run_provider.as_deref(),
+                run_provider_url.as_deref(),
+                &run_model,
+                run_executor_config.as_ref(),
+            ) {
+                remove_pid_file(&self.pipes_dir, name);
+                self.running.lock().await.remove(name);
+                return Err(pipe_target_error(name, &run_model, &reason));
+            }
 
             let executor = match self.executors.get(&run_agent) {
                 Some(executor) if executor.is_available() => executor.clone(),
@@ -6686,18 +6835,10 @@ impl PipeManager {
 
                     // Resolve runner configuration using the same path as manual runs.
                     let preset_ids = effective_preset_ids(&pipes_dir, config);
-                    let (
-                        model,
-                        provider,
-                        provider_url,
-                        api_key,
-                        preset_prompt,
-                        run_agent,
-                        executor_config,
-                        active_preset_id,
-                        active_preset_idx,
-                    ) = if let Some(preset) = mastra_workflow_preset(config, &executors) {
-                        (
+                    let resolution: std::result::Result<_, String> = if let Some(preset) =
+                        mastra_workflow_preset(config, &executors)
+                    {
+                        Ok((
                             preset.model,
                             preset.provider,
                             preset.url,
@@ -6707,9 +6848,9 @@ impl PipeManager {
                             None,
                             None,
                             None,
-                        )
+                        ))
                     } else if let Some(chat_config) = existing_chat_executor_config(config) {
-                        (
+                        Ok((
                             "existing chat".to_string(),
                             None,
                             None,
@@ -6719,7 +6860,7 @@ impl PipeManager {
                             Some(chat_config),
                             None,
                             None,
-                        )
+                        ))
                     } else if config.agent == "cloud-agent" {
                         let cloud = match cloud_agent_run_settings(config, body) {
                             Ok(cloud) => cloud,
@@ -6730,7 +6871,7 @@ impl PipeManager {
                                 continue;
                             }
                         };
-                        (
+                        Ok((
                             cloud.model,
                             Some(cloud.provider),
                             None,
@@ -6740,7 +6881,7 @@ impl PipeManager {
                             Some(cloud.executor_config),
                             None,
                             None,
-                        )
+                        ))
                     } else if !preset_ids.is_empty() {
                         let choice = if is_enterprise_managed(config) {
                             let preset_id = &preset_ids[0];
@@ -6757,6 +6898,7 @@ impl PipeManager {
                                 &fallback_registry,
                                 &preset_ids,
                                 0,
+                                &config.agent,
                             )
                         };
                         match choice {
@@ -6769,7 +6911,7 @@ impl PipeManager {
                                 prepare_preset_for_run(config, &mut resolved);
                                 info!("scheduler: pipe '{}' using preset '{}' → model={}, provider={:?}",
                                         name, preset_id, resolved.model, resolved.provider);
-                                (
+                                Ok((
                                     resolved.model,
                                     resolved.provider,
                                     resolved.url,
@@ -6779,7 +6921,7 @@ impl PipeManager {
                                     resolved.executor_config,
                                     Some(preset_id),
                                     Some(preset_idx),
-                                )
+                                ))
                             }
                             None => {
                                 let message = if is_enterprise_managed(config) {
@@ -6795,83 +6937,10 @@ impl PipeManager {
                                         format!("available presets: {}", available.join(", "))
                                     };
                                     format!(
-                                        "none of the configured fallback presets exist in settings ({available_hint})"
+                                        "none of the configured fallback presets exist in settings or are allowed for pipes (Codex ACP or a loopback local model; {available_hint})"
                                     )
                                 };
-                                warn!("scheduler: pipe '{}': {}", name, message);
-                                let failed_at = Utc::now();
-                                let mut execution_id = None;
-                                if let Some(ref store) = store {
-                                    if let Ok(id) = store
-                                        .create_execution(
-                                            name,
-                                            trigger,
-                                            &config.model,
-                                            config.provider.as_deref(),
-                                        )
-                                        .await
-                                    {
-                                        execution_id = Some(id);
-                                        let _ = store
-                                            .finish_execution(
-                                                id,
-                                                "failed",
-                                                "",
-                                                &message,
-                                                None,
-                                                Some("ai_preset_unavailable"),
-                                                Some(&message),
-                                                None,
-                                            )
-                                            .await;
-                                    }
-                                    let _ = store.upsert_scheduler_state(name, false).await;
-                                }
-                                {
-                                    let mut logs_guard = logs.lock().await;
-                                    let entry = logs_guard
-                                        .entry(name.clone())
-                                        .or_insert_with(VecDeque::new);
-                                    entry.push_front(PipeRunLog {
-                                        pipe_name: name.clone(),
-                                        started_at: failed_at,
-                                        finished_at: failed_at,
-                                        success: false,
-                                        stdout: String::new(),
-                                        stderr: message,
-                                    });
-                                    if entry.len() > PIPE_LOG_ACTIVE_KEEP_PER_PIPE {
-                                        entry.pop_back();
-                                    }
-                                }
-                                {
-                                    let mut qr = queued_or_running.lock().await;
-                                    qr.remove(name);
-                                }
-                                if let Some(ref cb) = on_run_complete {
-                                    cb(
-                                        name,
-                                        execution_id,
-                                        trigger,
-                                        false,
-                                        0.0,
-                                        Some("ai_preset_unavailable"),
-                                    );
-                                }
-                                // The run never happened, so don't let the claim
-                                // suppress the next delivery of this event.
-                                if let (Some((event, key)), Some(store)) =
-                                    (&event_claim, store.as_ref())
-                                {
-                                    if let Err(e) = store.release_event_run(name, event, key).await
-                                    {
-                                        warn!(
-                                            "scheduler: could not release event claim for '{}': {}",
-                                            name, e
-                                        );
-                                    }
-                                }
-                                continue;
+                                Err(message)
                             }
                         }
                     } else {
@@ -6884,7 +6953,7 @@ impl PipeManager {
                                     "scheduler: pipe '{}' has no preset configured, using user's default preset → model={}, provider={:?}",
                                     name, resolved.model, resolved.provider
                                 );
-                                (
+                                Ok((
                                     resolved.model,
                                     resolved.provider,
                                     resolved.url,
@@ -6894,9 +6963,9 @@ impl PipeManager {
                                     resolved.executor_config,
                                     None,
                                     None,
-                                )
+                                ))
                             }
-                            None => (
+                            None => Ok((
                                 config.model.clone(),
                                 config.provider.clone(),
                                 None,
@@ -6906,7 +6975,106 @@ impl PipeManager {
                                 None,
                                 None,
                                 None,
-                            ),
+                            )),
+                        }
+                    };
+                    let resolution = resolution.and_then(|target| {
+                        match pipe_target_refusal(
+                            &target.5,
+                            target.1.as_deref(),
+                            target.2.as_deref(),
+                            &target.0,
+                            target.6.as_ref(),
+                        ) {
+                            Some(reason) => Err(pipe_target_message(&target.0, &reason)),
+                            None => Ok(target),
+                        }
+                    });
+                    let (
+                        model,
+                        provider,
+                        provider_url,
+                        api_key,
+                        preset_prompt,
+                        run_agent,
+                        executor_config,
+                        active_preset_id,
+                        active_preset_idx,
+                    ) = match resolution {
+                        Ok(target) => target,
+                        Err(message) => {
+                            warn!("scheduler: pipe '{}': {}", name, message);
+                            let failed_at = Utc::now();
+                            let mut execution_id = None;
+                            if let Some(ref store) = store {
+                                if let Ok(id) = store
+                                    .create_execution(
+                                        name,
+                                        trigger,
+                                        &config.model,
+                                        config.provider.as_deref(),
+                                    )
+                                    .await
+                                {
+                                    execution_id = Some(id);
+                                    let _ = store
+                                        .finish_execution(
+                                            id,
+                                            "failed",
+                                            "",
+                                            &message,
+                                            None,
+                                            Some("ai_preset_unavailable"),
+                                            Some(&message),
+                                            None,
+                                        )
+                                        .await;
+                                }
+                                let _ = store.upsert_scheduler_state(name, false).await;
+                            }
+                            {
+                                let mut logs_guard = logs.lock().await;
+                                let entry =
+                                    logs_guard.entry(name.clone()).or_insert_with(VecDeque::new);
+                                entry.push_front(PipeRunLog {
+                                    pipe_name: name.clone(),
+                                    started_at: failed_at,
+                                    finished_at: failed_at,
+                                    success: false,
+                                    stdout: String::new(),
+                                    stderr: message,
+                                });
+                                if entry.len() > PIPE_LOG_ACTIVE_KEEP_PER_PIPE {
+                                    entry.pop_back();
+                                }
+                            }
+                            {
+                                let mut qr = queued_or_running.lock().await;
+                                qr.remove(name);
+                            }
+                            if let Some(ref cb) = on_run_complete {
+                                cb(
+                                    name,
+                                    execution_id,
+                                    trigger,
+                                    false,
+                                    0.0,
+                                    Some("ai_preset_unavailable"),
+                                );
+                            }
+                            // The run never happened, so don't let the claim
+                            // suppress the next delivery of this event.
+                            if let (Some((event, key)), Some(store)) =
+                                (&event_claim, store.as_ref())
+                            {
+                                if let Err(e) = store.release_event_run(name, event, key).await {
+                                    warn!(
+                                        "scheduler: could not release event claim for '{}': {}",
+                                        name, e
+                                    );
+                                }
+                            }
+                            continue;
                         }
                     };
 
@@ -15060,5 +15228,285 @@ Run the scheduled task.
                 "should be queueable after removal"
             );
         }
+    }
+
+    // -- personal rule: pipes run only on Codex or a loopback local model ----
+
+    fn guard_store(presets: serde_json::Value) -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let pipes_dir = temp.path().join("pipes");
+        std::fs::create_dir_all(&pipes_dir).unwrap();
+        std::fs::write(
+            temp.path().join("store.bin"),
+            serde_json::to_vec(&serde_json::json!({ "settings": { "aiPresets": presets } }))
+                .unwrap(),
+        )
+        .unwrap();
+        (temp, pipes_dir)
+    }
+
+    fn guard_presets() -> serde_json::Value {
+        serde_json::json!([
+            { "id": "screenpipe-cloud", "provider": "screenpipe-cloud", "model": "auto", "defaultPreset": true },
+            { "id": "chatgpt", "provider": "openai-chatgpt", "model": "gpt-5.6-terra", "url": "https://api.openai.com/v1" },
+            { "id": "claude", "provider": "anthropic", "model": "claude-sonnet-4-5", "apiKey": "k" },
+            { "id": "codex 2", "provider": "acp", "model": "codex-acp", "acpAgent": { "id": "codex-acp" } },
+            { "id": "ollama", "provider": "native-ollama", "model": "qwen3:8b", "url": "http://127.0.0.1:11434/v1" }
+        ])
+    }
+
+    fn refusal_for(pipes_dir: &Path, preset_id: &str) -> Option<String> {
+        let preset = resolve_preset(pipes_dir, preset_id).expect("preset exists");
+        pipe_target_refusal(
+            preset.executor.as_deref().unwrap_or("pi"),
+            preset.provider.as_deref(),
+            preset.url.as_deref(),
+            &preset.model,
+            preset.executor_config.as_ref(),
+        )
+    }
+
+    #[test]
+    fn pipe_guard_allows_only_codex_and_loopback_local_models() {
+        let (_temp, pipes_dir) = guard_store(guard_presets());
+        assert!(
+            refusal_for(&pipes_dir, "codex 2").is_none(),
+            "codex allowed"
+        );
+        assert!(
+            refusal_for(&pipes_dir, "ollama").is_none(),
+            "loopback ollama allowed"
+        );
+        for refused in ["screenpipe-cloud", "chatgpt", "claude"] {
+            assert!(
+                refusal_for(&pipes_dir, refused).is_some(),
+                "{refused} must be refused"
+            );
+        }
+
+        let local = |url: Option<&str>, model: &str| {
+            pipe_target_refusal("pi", Some("ollama"), url, model, None)
+        };
+        assert!(local(Some("http://[::1]:11434/v1"), "qwen3:8b").is_none());
+        assert!(local(Some("http://localhost:11434/v1"), "qwen3:8b").is_none());
+        assert!(pipe_target_refusal(
+            "pi",
+            Some("custom"),
+            Some("http://127.0.0.1:8080/v1"),
+            "llama",
+            None
+        )
+        .is_none());
+        assert!(local(Some("http://192.168.1.20:11434/v1"), "qwen3:8b").is_some());
+        assert!(local(Some("http://ollama.example.com/v1"), "qwen3:8b").is_some());
+        assert!(local(Some("http://localhost.example.com/v1"), "qwen3:8b").is_some());
+        assert!(
+            local(None, "qwen3:8b").is_some(),
+            "no URL cannot prove loopback"
+        );
+        assert!(
+            local(Some("http://127.0.0.1:11434/v1"), "gpt-oss:120b-cloud").is_some(),
+            "Ollama cloud model refused"
+        );
+        assert!(pipe_target_refusal(
+            "pi",
+            Some("custom"),
+            Some("http://10.0.0.5:8080/v1"),
+            "llama",
+            None
+        )
+        .is_some());
+
+        let acp = |agent: serde_json::Value| {
+            pipe_target_refusal("acp", Some("acp"), None, "m", Some(&agent))
+        };
+        assert!(acp(serde_json::json!({ "id": "codex" })).is_none());
+        assert!(acp(serde_json::json!({ "id": "claude-code-acp" })).is_some());
+        assert!(
+            acp(serde_json::json!({ "id": "codex-acp", "useScreenpipeCloud": true })).is_some()
+        );
+        assert!(pipe_target_refusal("cloud-agent", Some("codex"), None, "m", None).is_some());
+        assert!(pipe_target_refusal(CHAT_DESTINATION_EXECUTOR, None, None, "m", None).is_some());
+    }
+
+    #[test]
+    fn pipe_guard_chain_and_wildcard_skip_cloud_for_codex() {
+        let (temp, pipes_dir) = guard_store(guard_presets());
+        let registry = preset_fallback::PresetFallbackRegistry::new(temp.path());
+
+        let chain = vec!["screenpipe-cloud".to_string(), "codex 2".to_string()];
+        let choice = resolve_configured_preset(&pipes_dir, &registry, &chain, 0, "pi")
+            .expect("fallback chain reaches codex");
+        assert_eq!((choice.id.as_str(), choice.index), ("codex 2", 1));
+
+        let (config, _) = parse_frontmatter(
+            "---
+schedule: manual
+agent: pi
+preset: \"*\"
+---
+x
+",
+        )
+        .unwrap();
+        let ids = effective_preset_ids(&pipes_dir, &config);
+        assert_eq!(ids[0], "screenpipe-cloud", "wildcard lists cloud first");
+        let choice = resolve_configured_preset(&pipes_dir, &registry, &ids, 0, "pi")
+            .expect("wildcard reaches codex");
+        assert_eq!(choice.id, "codex 2");
+
+        let refused = vec![
+            "screenpipe-cloud".to_string(),
+            "chatgpt".to_string(),
+            "claude".to_string(),
+        ];
+        assert!(resolve_configured_preset(&pipes_dir, &registry, &refused, 0, "pi").is_none());
+    }
+
+    fn guard_manager(
+        presets: serde_json::Value,
+        pipe_md: &str,
+    ) -> (tempfile::TempDir, PipeManager, Arc<SequencedExecutor>) {
+        let (temp, pipes_dir) = guard_store(presets);
+        let dir = pipes_dir.join("guarded");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pipe.md"), pipe_md).unwrap();
+        let executor = Arc::new(SequencedExecutor {
+            outputs: std::sync::Mutex::new(VecDeque::from([AgentOutput {
+                stdout: "ran".to_string(),
+                stderr: String::new(),
+                success: true,
+                pid: None,
+            }])),
+            attempts: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut executors: HashMap<String, Arc<dyn AgentExecutor>> = HashMap::new();
+        executors.insert("pi".to_string(), executor.clone());
+        executors.insert("acp".to_string(), executor.clone());
+        let manager = PipeManager::new(pipes_dir, executors, None, 0);
+        (temp, manager, executor)
+    }
+
+    async fn guarded_run(
+        presets: serde_json::Value,
+        front_matter: &str,
+    ) -> (Result<PipeRunLog>, Vec<(String, Option<String>)>) {
+        let pipe_md = format!("---\nschedule: manual\nagent: pi\n{front_matter}---\nSummarize.\n");
+        let (_temp, manager, executor) = guard_manager(presets, &pipe_md);
+        manager.load_pipes().await.unwrap();
+        let result = manager.run_pipe_with_trigger("guarded", "manual").await;
+        let attempts = executor.attempts.lock().unwrap().clone();
+        (result, attempts)
+    }
+
+    #[tokio::test]
+    async fn pipe_guard_refuses_cloud_runs_and_never_calls_the_executor() {
+        // Explicit cloud preset.
+        let (result, attempts) =
+            guarded_run(guard_presets(), "model: auto\npreset: screenpipe-cloud\n").await;
+        let error = result
+            .expect_err("explicit cloud preset refused")
+            .to_string();
+        assert!(error.contains("allowed for pipes"), "{error}");
+        assert!(attempts.is_empty());
+
+        // No preset: the cloud default is refused, not sent.
+        let (result, attempts) = guarded_run(guard_presets(), "model: auto\n").await;
+        let error = result.expect_err("cloud default refused").to_string();
+        assert!(error.contains("refusing to run"), "{error}");
+        assert!(attempts.is_empty());
+
+        // Legacy model/provider with no presets in the store at all.
+        let (result, attempts) = guarded_run(
+            serde_json::json!([]),
+            "model: claude-haiku-4-5\nprovider: screenpipe\n",
+        )
+        .await;
+        let error = result
+            .expect_err("legacy cloud provider refused")
+            .to_string();
+        assert!(error.contains("refusing to run"), "{error}");
+        assert!(attempts.is_empty());
+
+        // Every candidate refused: the run fails with a clear error.
+        let (result, attempts) = guarded_run(
+            guard_presets(),
+            "model: auto\npreset:\n  - screenpipe-cloud\n  - chatgpt\n  - claude\n",
+        )
+        .await;
+        let error = result.expect_err("all candidates refused").to_string();
+        assert!(
+            error.contains("Codex ACP or a loopback local model"),
+            "{error}"
+        );
+        assert!(attempts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pipe_guard_runs_codex_after_skipping_cloud() {
+        let (result, attempts) = guarded_run(
+            guard_presets(),
+            "model: auto\npreset:\n  - screenpipe-cloud\n  - codex 2\n",
+        )
+        .await;
+        assert!(result.expect("codex run").success);
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].1.as_deref(), Some("acp"));
+    }
+
+    #[tokio::test]
+    async fn pipe_guard_covers_background_manual_runs() {
+        // The app's "run pipe" button uses start_pipe_background.
+        let pipe_md = "---\nschedule: manual\nagent: pi\nmodel: auto\npreset: screenpipe-cloud\n---\nSummarize.\n";
+        let (_temp, manager, executor) = guard_manager(guard_presets(), pipe_md);
+        manager.load_pipes().await.unwrap();
+        let error = manager
+            .start_pipe_background("guarded")
+            .await
+            .expect_err("background cloud run refused")
+            .to_string();
+        assert!(error.contains("refusing to run"), "{error}");
+        assert!(executor.attempts.lock().unwrap().is_empty());
+
+        let pipe_md = "---\nschedule: manual\nagent: pi\nmodel: auto\npreset:\n  - screenpipe-cloud\n  - codex 2\n---\nSummarize.\n";
+        let (_temp, manager, executor) = guard_manager(guard_presets(), pipe_md);
+        manager.load_pipes().await.unwrap();
+        manager.start_pipe_background("guarded").await.unwrap();
+        for _ in 0..100 {
+            if !executor.attempts.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let attempts = executor.attempts.lock().unwrap().clone();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].1.as_deref(), Some("acp"));
+    }
+
+    #[tokio::test]
+    async fn pipe_guard_marks_refused_scheduled_run_failed() {
+        let pipe_md = "---\nschedule: every 1m\nenabled: true\nagent: pi\nhistory: false\nmodel: auto\npreset: screenpipe-cloud\n---\nSummarize.\n";
+        let (_temp, mut manager, executor) = guard_manager(guard_presets(), pipe_md);
+        manager.load_pipes().await.unwrap();
+        manager.start_scheduler().await.unwrap();
+        let mut failure = None;
+        for _ in 0..100 {
+            failure = manager
+                .logs
+                .lock()
+                .await
+                .get("guarded")
+                .and_then(|logs| logs.front())
+                .map(|log| (log.success, log.stderr.clone()));
+            if failure.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        manager.stop_scheduler().await;
+        let (success, stderr) = failure.expect("scheduled refusal is logged");
+        assert!(!success);
+        assert!(stderr.contains("allowed for pipes"), "{stderr}");
+        assert!(executor.attempts.lock().unwrap().is_empty());
     }
 }
