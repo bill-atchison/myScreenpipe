@@ -82,6 +82,45 @@ What this covers, and what it does not:
   pipe agent with a shell could still read them.
 - The app chat and other non-pipe AI features are not covered.
 
+## Audio transcription stays local
+
+Audio is transcribed on this device only. A cloud engine (Screenpipe Cloud,
+Deepgram) or an OpenAI-compatible endpoint whose host is not `127.0.0.1`, `::1`
+or `localhost` is replaced by local Whisper (`whisper-large-v3-turbo-quantized`).
+A cloud live meeting provider (`screenpipe-cloud`, `deepgram-live`) is replaced
+by `selected-engine`, which streams through that same local engine; if
+transcription is disabled, live notes are off and background recording goes on.
+Each kind of refusal logs one `local-only transcription: refusing ...` warning
+per process. This covers background transcription, live meeting notes,
+`/audio/retranscribe` and `/meetings/:id/retranscribe` (including their `engine`
+override) and `/v1/audio/transcriptions`.
+
+Like the pipe guard, the engine rule applies to every build of this fork, flagged
+or not, with no setting to turn it off. Code: `crates/screenpipe-audio/src/local_stt.rs`,
+applied where audio options are built (`AudioManagerBuilder::build_options`), in
+the engine factory (`TranscriptionEngine::new`), for each live meeting session
+and for retranscribe requests.
+
+Recording never waits on this. If the Whisper model is not downloaded yet,
+audio is still saved and is transcribed once the model is there.
+
+In a personal build the app also stops switching paid accounts to Screenpipe
+Cloud transcription (`applyProCloudAudioDefaults`), and Settings > Recording
+hides the cloud engine and live provider choices.
+
+Limits:
+
+- A saved cloud choice is not rewritten in the settings store. The engine just
+  runs local Whisper instead, and Settings may show the old choice until you
+  pick another.
+- Whatever listens on a loopback port gets the audio. A port forward there sends
+  it to the forwarded machine.
+- The Settings button that tests an OpenAI-compatible endpoint sends one second
+  of silence to the URL you typed, wherever it points. No recorded audio goes
+  with it.
+- An unflagged build still offers the cloud choices in Settings, and a paid
+  account is still switched to them; the engine then runs local Whisper anyway.
+
 ## First run
 
 1. Sign in with a free Screenpipe account.
@@ -468,6 +507,13 @@ Keep this list complete so upstream merges stay easy to review.
 | `apps/screenpipe-app-tauri/src-tauri/src/server_core.rs` | spawn the embedding worker when enabled (+6 lines) |
 | `apps/screenpipe-app-tauri/components/settings/recording-settings.tsx` | Semantic search switch, search index entry, restart-required entry (+23 lines) |
 | `apps/screenpipe-app-tauri/lib/utils/tauri.ts` | `enableSemanticSearch` in the generated settings type (+6 lines) |
+| `crates/screenpipe-audio/src/lib.rs` | `pub mod local_stt;` |
+| `crates/screenpipe-audio/src/transcription/engine.rs` | `TranscriptionEngine::new` runs `local_only_engine` first |
+| `crates/screenpipe-audio/src/audio_manager/builder.rs` | `build_options` applies the local-only engine and live provider before validating |
+| `crates/screenpipe-audio/src/meeting_streaming/controller.rs` | `effective_streaming_config` passes through `local_only_meeting_config`; two cloud-escalation tests replaced |
+| `crates/screenpipe-engine/src/routes/retranscribe.rs` | both handlers resolve the engine through `local_engine_for_request`; test |
+| `apps/screenpipe-app-tauri/lib/hooks/use-settings.tsx` | `applyProCloudAudioDefaults` exported, skipped in a personal build |
+| `apps/screenpipe-app-tauri/components/settings/recording-settings.tsx` | personal build hides cloud engine and live provider choices, with notes |
 | `Cargo.lock`, `apps/screenpipe-app-tauri/src-tauri/Cargo.lock` | new dependencies of `screenpipe-embed` |
 | `docs/COVERAGE.md`, `docs/coverage/CORE.md`, `docs/coverage/core-engine-map.json` | coverage entries for the embedding files |
 
@@ -479,4 +525,7 @@ Files added by this fork (not upstream): `PERSONAL.md`,
 `crates/screenpipe-embed/`, `crates/screenpipe-engine/src/embedding_worker.rs`,
 `crates/screenpipe-engine/src/routes/semantic_search.rs`,
 `crates/screenpipe-db/src/db/embeddings.rs`,
-`crates/screenpipe-db/src/migrations/20261126120000_text_embeddings.sql`.
+`crates/screenpipe-db/src/migrations/20261126120000_text_embeddings.sql`,
+`crates/screenpipe-audio/src/local_stt.rs`,
+`apps/screenpipe-app-tauri/lib/personal-build.ts`,
+`apps/screenpipe-app-tauri/lib/hooks/__tests__/personal-cloud-audio-defaults.test.ts`.
