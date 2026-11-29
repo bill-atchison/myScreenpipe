@@ -196,6 +196,51 @@ mod tests {
         }
     }
 
+    /// Counts WARN and DEBUG events on the current thread.
+    #[derive(Clone, Default)]
+    struct LevelCount(Arc<std::sync::Mutex<(usize, usize)>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LevelCount {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut count = self.0.lock().unwrap();
+            match *event.metadata().level() {
+                tracing::Level::WARN => count.0 += 1,
+                tracing::Level::DEBUG => count.1 += 1,
+                _ => {}
+            }
+        }
+    }
+
+    // The warned-once flags are per process and other tests may trip them
+    // first, so this only checks that repeats never warn again: at most one
+    // warning per kind, every other refusal at debug.
+    #[test]
+    fn repeated_refusals_warn_at_most_once_per_kind() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let count = LevelCount::default();
+        let subscriber = tracing_subscriber::registry().with(count.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..3 {
+                local_only_engine(Arc::new(AudioTranscriptionEngine::Deepgram), None);
+                local_only_meeting_config(MeetingStreamingConfig::from_settings(
+                    true,
+                    "screenpipe-cloud",
+                    None,
+                    None,
+                    None,
+                    None,
+                ));
+            }
+        });
+        let (warns, debugs) = *count.0.lock().unwrap();
+        assert!(warns <= 2, "{warns} warnings for 6 refusals of 2 kinds");
+        assert_eq!(warns + debugs, 6);
+    }
+
     #[tokio::test]
     async fn audio_manager_options_record_locally_with_cloud_settings() {
         let dir = tempfile::tempdir().unwrap();
