@@ -65,10 +65,9 @@ impl SegmentationManager {
             ) {
                 Ok(ext) => Some(Arc::new(StdMutex::new(ext))),
                 Err(e) => {
-                    warn!(
-                        "failed to load embedding model (possibly corrupt): {}. re-downloading",
-                        e
-                    );
+                    // A session-build failure is not evidence of a corrupt file
+                    // (CoreML compile errors land here), and nothing is re-downloaded.
+                    warn!("failed to initialize embedding model: {e}");
                     None
                 }
             }
