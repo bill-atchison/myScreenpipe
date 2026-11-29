@@ -1051,12 +1051,36 @@ mod tests {
         }
     }
 
+    /// The pipes dir for a test, `<tmp>/pipes`, with `<tmp>/store.bin` holding
+    /// a Codex ACP preset: the pipe guard runs pipes only on Codex or a local
+    /// model, and the fake executor stands in for the ACP executor.
+    fn test_pipes_dir(dir: &TempDir) -> std::path::PathBuf {
+        let pipes_dir = dir.path().join("pipes");
+        std::fs::create_dir_all(&pipes_dir).unwrap();
+        std::fs::write(
+            dir.path().join("store.bin"),
+            serde_json::to_vec(&json!({
+                "settings": { "aiPresets": [{
+                    "id": "codex",
+                    "provider": "acp",
+                    "model": "codex-acp",
+                    "acpAgent": { "id": "codex-acp" }
+                }] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        pipes_dir
+    }
+
+    // `agent: acp` as well as the preset: stop looks the executor up by the
+    // pipe's own `agent`, not by the preset's executor.
     fn write_test_pipe(dir: &TempDir, name: &str) {
-        let pipe_dir = dir.path().join(name);
+        let pipe_dir = test_pipes_dir(dir).join(name);
         std::fs::create_dir_all(&pipe_dir).unwrap();
         std::fs::write(
             pipe_dir.join("pipe.md"),
-            "---\nschedule: manual\nenabled: true\nagent: fake\n---\n\nstop test pipe\n",
+            "---\nschedule: manual\nenabled: true\nagent: acp\npreset: codex\n---\n\nstop test pipe\n",
         )
         .unwrap();
     }
@@ -1122,14 +1146,9 @@ mod tests {
 
         let executor = Arc::new(FakeExecutor::new(FakePublishMode::Immediate, 4242));
         let mut executors: HashMap<String, Arc<dyn AgentExecutor>> = HashMap::new();
-        executors.insert("fake".to_string(), executor.clone());
+        executors.insert("acp".to_string(), executor.clone());
         let persisted_store: Arc<dyn PipeStore> = store;
-        let mgr = PipeManager::new(
-            dir.path().to_path_buf(),
-            executors,
-            Some(persisted_store),
-            3030,
-        );
+        let mgr = PipeManager::new(test_pipes_dir(&dir), executors, Some(persisted_store), 3030);
         mgr.reload_pipes().await.unwrap();
         let pm = Arc::new(Mutex::new(mgr));
         let app = tracked_run_router(pm);
@@ -1197,14 +1216,9 @@ mod tests {
         let store = Arc::new(SqlitePipeStore::new(db));
         let executor = Arc::new(FakeExecutor::new(FakePublishMode::Immediate, 4243));
         let mut executors: HashMap<String, Arc<dyn AgentExecutor>> = HashMap::new();
-        executors.insert("fake".to_string(), executor.clone());
+        executors.insert("acp".to_string(), executor.clone());
         let persisted_store: Arc<dyn PipeStore> = store.clone();
-        let mgr = PipeManager::new(
-            dir.path().to_path_buf(),
-            executors,
-            Some(persisted_store),
-            3030,
-        );
+        let mgr = PipeManager::new(test_pipes_dir(&dir), executors, Some(persisted_store), 3030);
         mgr.reload_pipes().await.unwrap();
         let app = tracked_run_router(Arc::new(Mutex::new(mgr)));
 
@@ -1246,7 +1260,7 @@ mod tests {
 
         let trigger_context: Value = serde_json::from_str(
             &std::fs::read_to_string(
-                dir.path()
+                test_pipes_dir(&dir)
                     .join("meeting-summary")
                     .join(".trigger-context.json"),
             )
@@ -1331,9 +1345,9 @@ mod tests {
         let live_pid = std::process::id();
         let executor = std::sync::Arc::new(FakeExecutor::new(FakePublishMode::Immediate, live_pid));
         let mut executors: HashMap<String, std::sync::Arc<dyn AgentExecutor>> = HashMap::new();
-        executors.insert("fake".to_string(), executor.clone());
+        executors.insert("acp".to_string(), executor.clone());
         let pm = std::sync::Arc::new(Mutex::new(PipeManager::new(
-            dir.path().to_path_buf(),
+            test_pipes_dir(&dir),
             executors,
             None,
             3030,
@@ -1354,9 +1368,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let executor = std::sync::Arc::new(FakeExecutor::new(FakePublishMode::Deferred, 4343));
         let mut executors: HashMap<String, std::sync::Arc<dyn AgentExecutor>> = HashMap::new();
-        executors.insert("fake".to_string(), executor.clone());
+        executors.insert("acp".to_string(), executor.clone());
         let pm = std::sync::Arc::new(Mutex::new(PipeManager::new(
-            dir.path().to_path_buf(),
+            test_pipes_dir(&dir),
             executors,
             None,
             3030,
