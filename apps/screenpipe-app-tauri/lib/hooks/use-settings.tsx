@@ -29,6 +29,7 @@ import {
 	normalizeAppUser,
 } from "@/lib/app-entitlement";
 import { screenpipeWebUrl } from "@/lib/web-url";
+import { isPersonalBuild } from "@/lib/personal-build";
 import type { SourceCitation } from "@/lib/source-citations";
 import type {
 	EnterpriseAppUpdatePolicy,
@@ -692,7 +693,9 @@ const DEFAULT_AUDIO_ENGINE = "whisper-large-v3-turbo-quantized";
 const isLoggedInProUser = (user: User | null | undefined) =>
 	hasAppEntitlement(user as any) && Boolean(user?.token);
 
-const applyProCloudAudioDefaults = (settings: Settings): Settings => {
+export const applyProCloudAudioDefaults = (settings: Settings): Settings => {
+	// Personal build: audio is transcribed locally only (PERSONAL.md).
+	if (isPersonalBuild()) return settings;
 	if (!isLoggedInProUser(settings.user)) return settings;
 	if ((settings as any)._proCloudAudioDefaultsAppliedV2) return settings;
 

@@ -194,6 +194,7 @@ import { msg, useMessages } from "gt-react";
 import { localizeDefinitions } from "@/lib/i18n/definitions";
 import { useUiLocale } from "@/lib/i18n/provider";
 import { useUiLocale as useLocale } from "@/lib/i18n/provider";
+import { isPersonalBuild } from "@/lib/personal-build";
 
 
 type PermissionsStatus = {
@@ -2851,6 +2852,7 @@ Your screen is a pipe. Everything you see, hear, and type flows through it. Scre
                     <SelectValue placeholder={ui("Select engine")} />
                   </SelectTrigger>
                   <SelectContent>
+                    {!isPersonalBuild() && (
                     <SelectGroup>
                       <SelectLabel className="text-[10px] text-muted-foreground/70 normal-case tracking-wider">Cloud</SelectLabel>
                       <SelectItem value="screenpipe-cloud">
@@ -2858,6 +2860,7 @@ Your screen is a pipe. Everything you see, hear, and type flows through it. Scre
                       </SelectItem>
                       <SelectItem value="deepgram">Deepgram</SelectItem>
                     </SelectGroup>
+                    )}
                     <SelectGroup>
                       <SelectLabel className="text-[10px] text-muted-foreground/70 normal-case tracking-wider">Offline</SelectLabel>
                       <SelectItem value="whisper-large-v3-turbo">Whisper Turbo</SelectItem>
@@ -2876,6 +2879,12 @@ Your screen is a pipe. Everything you see, hear, and type flows through it. Scre
                 </Select>
               </div>
             </div>
+            {isPersonalBuild() && (
+              <p data-testid="personal-local-stt-note" className="mt-2 ml-[26px] text-xs text-muted-foreground">
+                Personal build: audio is transcribed on this device only. Cloud engines, and
+                OpenAI-compatible endpoints off localhost, run on local Whisper instead.
+              </p>
+            )}
             {audioEngineResolution.fallbackReason && (
               <Alert
                 data-testid="audio-engine-fallback-alert"
@@ -3445,8 +3454,12 @@ Your screen is a pipe. Everything you see, hear, and type flows through it. Scre
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="selected-engine">Current transcription engine</SelectItem>
-                      <SelectItem value="screenpipe-cloud">Screenpipe cloud live</SelectItem>
-                      <SelectItem value="deepgram-live">Direct Deepgram live</SelectItem>
+                      {!isPersonalBuild() && (
+                        <>
+                          <SelectItem value="screenpipe-cloud">Screenpipe cloud live</SelectItem>
+                          <SelectItem value="deepgram-live">Direct Deepgram live</SelectItem>
+                        </>
+                      )}
                     </SelectContent>
                   </Select>
                 )}
@@ -3466,7 +3479,13 @@ Your screen is a pipe. Everything you see, hear, and type flows through it. Scre
                 />
               </div>
             </div>
-            {(settings.meetingLiveTranscriptionEnabled ?? true) &&
+            {isPersonalBuild() && (settings.meetingLiveTranscriptionEnabled ?? true) && (
+              <p data-testid="personal-local-live-note" className="mt-2 ml-[26px] text-xs text-muted-foreground">
+                Personal build: live notes use your transcription engine on this device. A
+                cloud live provider saved earlier runs on it instead.
+              </p>
+            )}
+            {!isPersonalBuild() && (settings.meetingLiveTranscriptionEnabled ?? true) &&
               (settings.meetingLiveTranscriptionProvider ?? "selected-engine") === "screenpipe-cloud" &&
               !settings.user?.token && (
               <p className="mt-2 ml-[26px] text-xs text-muted-foreground">
