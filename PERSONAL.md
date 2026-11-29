@@ -367,7 +367,10 @@ there (an SSH `-L 11434:...` tunnel, a WSL or VM forward) sends them to the
 forwarded machine, so don't forward that port while snippet capture is on.
 
 A snippet whose own request keeps failing (an empty reply, a 4xx other than a
-missing model) gets the fallback after 3 tries instead of holding up the rest.
+missing model) or timing out gets the fallback after 3 tries instead of holding
+up the rest. Until the model has titled at least one snippet since the engine
+started, such failures count as Ollama being unavailable, so a model that
+cannot do the job (an embedding model, say) never marks everything "Snippet".
 
 Set up once: install Ollama, then `ollama pull qwen2.5-coder:14b`. To use another
 local model there is no Settings UI; set it one of these ways (restart the

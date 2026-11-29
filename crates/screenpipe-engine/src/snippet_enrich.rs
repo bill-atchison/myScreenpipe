@@ -8,11 +8,12 @@
 //! Privacy: snippet text never leaves the machine. The only destination is
 //! Ollama on a loopback IP (`OLLAMA_URL`); `OllamaClient::new` refuses any
 //! other host and any model whose name says "cloud", and the client ignores
-//! proxy settings and follows no redirects. Right before each snippet is sent
-//! `/api/show` must confirm the model runs locally: Ollama marks a model it proxies to
-//! ollama.com (a `*-cloud` model or an alias built `FROM` one) with
-//! `remote_host` / `remote_model`, and an error or unreadable reply counts
-//! as remote too. Model output that looks like a secret is never written.
+//! proxy settings and follows no redirects. Right before each snippet is
+//! sent, `/api/show` must confirm the model runs locally: Ollama marks a
+//! model it proxies to ollama.com (a `*-cloud` model or an alias built
+//! `FROM` one) with `remote_host` / `remote_model`, and an error or
+//! unreadable reply counts as remote too. Model output that looks like a
+//! secret is never written.
 //!
 //! CPU: a background CPU permit is taken before each call only to wait for
 //! the lane and for a suspension to end; it is dropped before the call
@@ -24,7 +25,10 @@
 //! (2^n minutes after n failures in a row, at most an hour); each distinct
 //! cause is logged once per process. When only one snippet's request fails
 //! (an empty reply, another 4xx), the pass goes on; after `MAX_TRIES` such
-//! failures that snippet gets the fallback so it cannot stall the queue.
+//! failures, or timeouts, that snippet gets the fallback so it cannot stall
+//! the queue. Until the model has answered any snippet since startup, such
+//! failures count as Ollama being unavailable instead, so a model that
+//! cannot do the job never writes the fallback to everything.
 
 use crate::snippet_worker::contains_secret;
 use anyhow::{bail, Result};
@@ -103,6 +107,10 @@ pub struct OllamaClient {
 impl OllamaClient {
     /// `base` is Ollama's root, e.g. `OLLAMA_URL`.
     pub fn new(base: &str, model: &str) -> Result<Self> {
+        Self::with_timeout(base, model, TIMEOUT)
+    }
+
+    fn with_timeout(base: &str, model: &str, timeout: Duration) -> Result<Self> {
         let base = loopback_url(base)?;
         let model = model.trim();
         if model.is_empty() {
@@ -115,7 +123,7 @@ impl OllamaClient {
             // A proxy or a redirect would send the snippet somewhere else.
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(TIMEOUT)
+            .timeout(timeout)
             .build()?;
         Ok(Self {
             client,
@@ -125,9 +133,9 @@ impl OllamaClient {
         })
     }
 
-    /// A successful JSON object reply. Connection errors, timeouts, 5xx and
-    /// 404 (model not pulled) are `Unavailable`; another 4xx or an odd 2xx
-    /// reply is about this request (`Content`).
+    /// A successful JSON object reply. Connection errors, 5xx and 404 (model
+    /// not pulled) are `Unavailable`, a timeout is `Timeout`; another 4xx or
+    /// an odd 2xx reply is about this request (`Content`).
     async fn post(&self, url: &reqwest::Url, body: &Value) -> Result<Value, AskError> {
         let response = self
             .client
@@ -136,19 +144,23 @@ impl OllamaClient {
             .send()
             .await
             .map_err(|e| {
-                AskError::Unavailable(if e.is_connect() {
-                    format!("Ollama is not running at {OLLAMA_URL}")
+                if e.is_connect() {
+                    AskError::Unavailable(format!("Ollama is not running at {OLLAMA_URL}"))
                 } else if e.is_timeout() {
-                    "Ollama timed out".to_string()
+                    AskError::Timeout("Ollama timed out".to_string())
                 } else {
-                    format!("Ollama request failed: {e}")
-                })
+                    AskError::Unavailable(format!("Ollama request failed: {e}"))
+                }
             })?;
         let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|e| AskError::Unavailable(format!("Ollama reply cut off ({status}): {e}")))?;
+        let text = response.text().await.map_err(|e| {
+            let cause = format!("Ollama reply cut off ({status}): {e}");
+            if e.is_timeout() {
+                AskError::Timeout(cause)
+            } else {
+                AskError::Unavailable(cause)
+            }
+        })?;
         let reply: Option<Value> = serde_json::from_str(&text).ok();
         if !status.is_success() {
             let error = reply
@@ -208,6 +220,8 @@ impl OllamaClient {
 pub enum AskError {
     /// Ollama cannot be used right now: stop the pass and back off.
     Unavailable(String),
+    /// The request timed out: back off, and count a try for this snippet.
+    Timeout(String),
     /// This snippet's request failed: retry it, then give up on it.
     Content(String),
 }
@@ -215,7 +229,9 @@ pub enum AskError {
 impl AskError {
     fn cause(self) -> String {
         match self {
-            AskError::Unavailable(cause) | AskError::Content(cause) => cause,
+            AskError::Unavailable(cause) | AskError::Timeout(cause) | AskError::Content(cause) => {
+                cause
+            }
         }
     }
 }
@@ -331,6 +347,8 @@ pub struct Backoff {
     failures: u32,
     until: Option<Instant>,
     tries: HashMap<i64, u32>,
+    /// The model has answered a snippet since startup.
+    ever_ok: bool,
 }
 
 /// 2^n minutes after n failures in a row, at most an hour.
@@ -349,6 +367,23 @@ impl Backoff {
         self.failures = 0;
         self.until = None;
     }
+
+    /// Count a failed try of snippet `id`; `true` (and forgotten) once it
+    /// reaches `MAX_TRIES` and should get the fallback.
+    fn try_failed(&mut self, id: i64) -> bool {
+        let tries = self.tries.entry(id).or_default();
+        *tries += 1;
+        if *tries >= MAX_TRIES {
+            self.tries.remove(&id);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn cut(cause: &str) -> String {
+    cause.chars().take(MAX_CAUSE_CHARS).collect()
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -395,7 +430,7 @@ where
         return Ok(stats);
     }
     fn unavailable(stats: &mut EnrichStats, backoff: &mut Backoff, cause: String) {
-        let cause: String = cause.chars().take(MAX_CAUSE_CHARS).collect();
+        let cause = cut(&cause);
         warn_once(&cause);
         backoff.failed(Instant::now());
         stats.unavailable = Some(cause);
@@ -404,6 +439,13 @@ where
     if backoff.tries.len() > MAX_TRACKED_TRIES {
         backoff.tries.clear();
     }
+    // A Content failure counts toward a snippet's fallback only once the
+    // model has answered some snippet since startup (this pass included):
+    // until then every request failing means the model (or this Ollama)
+    // cannot do the job, an availability problem, not a bad snippet.
+    let mut content_failed: Vec<(i64, Option<String>)> = Vec::new();
+    let mut last_content_cause = String::new();
+    let mut give_up: Vec<(i64, Option<String>)> = Vec::new();
     for snippet in snippets {
         // Wait for the lane and for any suspension, then let go: Ollama's
         // CPU is another process's, and other background work may run.
@@ -417,42 +459,68 @@ where
         let result = ask(request(&snippet)).await;
         let elapsed = started.elapsed();
         let language = snippet.language.as_deref();
-        let update = match result {
+        match result {
             Err(AskError::Unavailable(cause)) => {
                 unavailable(&mut stats, backoff, cause);
                 break;
             }
+            Err(AskError::Timeout(cause)) => {
+                // Back off, but a snippet that always times out must not
+                // stall the queue: it counts a try too.
+                unavailable(&mut stats, backoff, cause);
+                if backoff.try_failed(snippet.id) {
+                    give_up.push((snippet.id, snippet.language.clone()));
+                }
+                break;
+            }
             Ok(reply) => {
+                backoff.ever_ok = true;
                 backoff.answered();
                 backoff.tries.remove(&snippet.id);
-                Some(validate(&reply, language).unwrap_or_else(|| {
+                let update = validate(&reply, language).unwrap_or_else(|| {
                     stats.fallback += 1;
                     fallback(language)
-                }))
-            }
-            Err(AskError::Content(cause)) => {
-                // Only this snippet's request failed: the rest go on.
-                backoff.answered();
-                let tries = backoff.tries.entry(snippet.id).or_default();
-                *tries += 1;
-                let tries = *tries;
-                debug!(id = snippet.id, tries, "snippets: enrich failed: {cause}");
-                if tries >= MAX_TRIES {
-                    backoff.tries.remove(&snippet.id);
-                    stats.fallback += 1;
-                    Some(fallback(language))
-                } else {
-                    None
+                });
+                if db.update_snippet(snippet.id, &update).await?.is_some() {
+                    stats.enriched += 1;
                 }
             }
-        };
-        if let Some(update) = update {
-            if db.update_snippet(snippet.id, &update).await?.is_some() {
-                stats.enriched += 1;
+            Err(AskError::Content(cause)) => {
+                let cause = cut(&cause);
+                debug!(id = snippet.id, "snippets: enrich failed: {cause}");
+                content_failed.push((snippet.id, snippet.language.clone()));
+                last_content_cause = cause;
+                // Two in a row with nothing working: stop, see below.
+                if !backoff.ever_ok && content_failed.len() >= 2 {
+                    break;
+                }
             }
         }
         // Rest at least as long as the call took: about half the time busy.
         tokio::time::sleep(elapsed.max(MIN_REST)).await;
+    }
+    if backoff.ever_ok {
+        for (id, language) in content_failed {
+            if backoff.try_failed(id) {
+                give_up.push((id, language));
+            }
+        }
+    } else if !content_failed.is_empty() && stats.unavailable.is_none() {
+        unavailable(
+            &mut stats,
+            backoff,
+            format!("every request failed: {last_content_cause}"),
+        );
+    }
+    for (id, language) in give_up {
+        stats.fallback += 1;
+        if db
+            .update_snippet(id, &fallback(language.as_deref()))
+            .await?
+            .is_some()
+        {
+            stats.enriched += 1;
+        }
     }
     if stats.enriched > 0 {
         debug!(
@@ -789,6 +857,61 @@ mod tests {
         assert!(backoff.tries.is_empty());
     }
 
+    /// A model that fails every request (an embedding model, an Ollama that
+    /// rejects the body) is unavailable: it backs off after two failures in a
+    /// row and never writes the fallback, however many passes run.
+    #[tokio::test]
+    async fn a_model_that_fails_every_request_never_writes_the_fallback() {
+        let db = db_with(&["let a = 1;", "let b = 2;", "let c = 3;"]).await;
+        let calls = AtomicU32::new(0);
+        let mut backoff = Backoff::default();
+        for n in 1..=MAX_TRIES + 2 {
+            backoff.until = None;
+            let stats = pass(&db, &governor(), &mut backoff, local, |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Err(AskError::Content("Ollama 400: bad request".to_string())) }
+            })
+            .await
+            .unwrap();
+            assert!(stats.unavailable.unwrap().contains("every request failed"));
+            assert_eq!((stats.enriched, stats.fallback), (0, 0));
+            assert_eq!(backoff.failures, n, "backs off");
+            assert!(backoff.tries.is_empty(), "no tries counted");
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2 * (MAX_TRIES + 2),
+            "stops after two failures in a row"
+        );
+        assert!(all(&db).await.iter().all(|s| s.enriched_at.is_none()));
+    }
+
+    /// A snippet that always times out backs off each time, and still gets
+    /// the fallback after `MAX_TRIES` so it cannot stall the queue.
+    #[tokio::test]
+    async fn a_snippet_that_always_times_out_falls_back_after_three_tries() {
+        let db = db_with(&["let slow = 1;"]).await;
+        let mut backoff = Backoff::default();
+        for n in 1..=MAX_TRIES {
+            backoff.until = None;
+            let stats = pass(&db, &governor(), &mut backoff, local, |_| async {
+                Err(AskError::Timeout("Ollama timed out".to_string()))
+            })
+            .await
+            .unwrap();
+            assert_eq!(stats.unavailable.as_deref(), Some("Ollama timed out"));
+            assert_eq!(backoff.failures, n, "backs off");
+            let s = &all(&db).await[0];
+            if n < MAX_TRIES {
+                assert!(s.enriched_at.is_none());
+            } else {
+                assert_eq!(s.title.as_deref(), Some("Snippet"));
+                assert_eq!(s.tags, ["rust"]);
+                assert_eq!((stats.enriched, stats.fallback), (1, 1));
+            }
+        }
+    }
+
     #[test]
     fn remembered_causes_are_capped() {
         let mut seen = HashSet::new();
@@ -855,6 +978,12 @@ mod tests {
                 "broken",
                 ResponseTemplate::new(500).set_body_json(json!({"error": "runner crashed"})),
             ),
+            (
+                "slow",
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"message": {"content": "{}"}}))
+                    .set_delay(Duration::from_secs(5)),
+            ),
         ] {
             Mock::given(method("POST"))
                 .and(path("/api/chat"))
@@ -880,6 +1009,12 @@ mod tests {
         assert!(content(chat("toolong").await.unwrap_err()).contains("too long"));
         assert!(unavailable(chat("missing").await.unwrap_err()).contains("not found"));
         assert!(unavailable(chat("broken").await.unwrap_err()).contains("500"));
+        let slow =
+            OllamaClient::with_timeout(&server.uri(), "slow", Duration::from_millis(200)).unwrap();
+        assert!(
+            matches!(slow.chat(json!({})).await, Err(AskError::Timeout(_))),
+            "a timeout is its own class"
+        );
         // A port nothing listens on (wiremock keeps dropped servers pooled).
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
