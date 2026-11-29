@@ -60,7 +60,7 @@ Cloud or a chat preset (`PIPE_CLOUD_ROUTES` in
 cloud sign-in token only for a Screenpipe Cloud run. Every other pipe run uses
 its own Pi config, `~/.screenpipe/pi-config-pipes/<pipe>`, rebuilt on each
 run. It holds only the one provider that run uses, no stored sign-ins, and
-your Pi settings, packages and sessions. Provider API keys inherited from the
+your Pi settings, model catalog cache, packages and sessions. Provider API keys inherited from the
 app's environment (Anthropic, OpenAI, OpenRouter and the rest) are removed. The app chat keeps using `pi-config` unchanged.
 
 What this covers, and what it does not:
@@ -75,6 +75,11 @@ What this covers, and what it does not:
   That is what they are for.
 - Codex uses your own `~/.codex/config.toml`, and any `OPENAI_BASE_URL` set in
   the app's environment.
+- Only credentials in the environment are removed. Credential files Pi can
+  find on its own, such as `~/.config/gcloud/application_default_credentials.json`
+  and `~/.aws`, stay on disk. Pi 0.84.1 counts them as signed in only when
+  the matching environment variables are set, and those are removed, but a
+  pipe agent with a shell could still read them.
 - The app chat and other non-pipe AI features are not covered.
 
 ## First run

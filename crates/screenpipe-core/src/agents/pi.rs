@@ -3122,9 +3122,11 @@ fn get_pi_config_dir() -> Result<PathBuf> {
     pi_config_dir()
 }
 
-/// Provider credentials pi reads from the environment (pi-ai
-/// `env-api-keys.js` and its providers), removed from pipe runs that are not
-/// on Screenpipe Cloud.
+/// Provider credentials pi reads from the environment (pi-ai 0.84.1
+/// `env-api-keys.js`, its providers, and the AWS SDK credential chain its
+/// Bedrock provider uses), removed from pipe runs that are not on Screenpipe
+/// Cloud. The Google Cloud project and location vars are not secrets, but
+/// pi-ai only treats Vertex ADC credentials as usable when they are set.
 const PIPE_REMOVED_PROVIDER_ENV: &[&str] = &[
     "AI_GATEWAY_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -3136,6 +3138,12 @@ const PIPE_REMOVED_PROVIDER_ENV: &[&str] = &[
     "AWS_SESSION_TOKEN",
     "AWS_PROFILE",
     "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_ROLE_ARN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
     "AZURE_OPENAI_API_KEY",
     "BASETEN_API_KEY",
     "CEREBRAS_API_KEY",
@@ -3143,10 +3151,13 @@ const PIPE_REMOVED_PROVIDER_ENV: &[&str] = &[
     "COPILOT_GITHUB_TOKEN",
     "DEEPSEEK_API_KEY",
     "FIREWORKS_API_KEY",
+    "GCLOUD_PROJECT",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_CLOUD_API_KEY",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_CLOUD_PROJECT",
     "GROQ_API_KEY",
     "HF_TOKEN",
     "KIMI_API_KEY",
@@ -3198,7 +3209,9 @@ const SCREENPIPE_CLOUD_HOSTS: &[&str] = &["screenpipe.com", "screenpi.pe"];
 /// app chat also uses, so it is left alone) as an allowlist:
 /// - `models.json` with only `provider`, the one this run uses;
 /// - an empty `auth.json` (openai-chatgpt's token comes via the environment);
-/// - `settings.json` and the seeding marker, copied;
+/// - `settings.json`, the seeding marker and `models-store.json` (pi's cache
+///   of fetched model catalogs: model metadata and HTTP validators, no
+///   credentials), copied;
 /// - `npm` (packages) and `sessions` linked, not copied;
 /// - nothing else.
 /// Rewritten on every run so it never goes stale. As a backstop the copied
@@ -3244,7 +3257,7 @@ fn pipe_agent_dir(
         ),
         ("auth.json", b"{}".to_vec()),
     ];
-    for name in ["settings.json", PI_MIGRATION_MARKER] {
+    for name in ["settings.json", "models-store.json", PI_MIGRATION_MARKER] {
         match std::fs::read(source.join(name)) {
             Ok(bytes) => files.push((name, bytes)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -3292,8 +3305,22 @@ fn pipe_agent_dir(
     Ok(dest)
 }
 
+/// `read_link` on a Windows junction returns an NT path (`\??\C:\...`), and
+/// may return a verbatim one (`\\?\C:\...`); strip either so it compares
+/// equal to the plain path it was made from.
+fn strip_link_prefix(target: &Path) -> &Path {
+    let text = target.as_os_str().to_str().unwrap_or_default();
+    match text
+        .strip_prefix(r"\??\")
+        .or_else(|| text.strip_prefix(r"\\?\"))
+    {
+        Some(rest) if !rest.starts_with("UNC\\") => Path::new(rest),
+        _ => target,
+    }
+}
+
 fn link_shared_dir(from: &Path, to: &Path) -> Result<()> {
-    if std::fs::read_link(to).is_ok_and(|target| target == from) {
+    if std::fs::read_link(to).is_ok_and(|target| strip_link_prefix(&target) == from) {
         return Ok(());
     }
     if std::fs::symlink_metadata(to).is_ok() {
@@ -3303,11 +3330,18 @@ fn link_shared_dir(from: &Path, to: &Path) -> Result<()> {
     std::os::unix::fs::symlink(from, to)?;
     #[cfg(windows)]
     if std::os::windows::fs::symlink_dir(from, to).is_err() {
-        // Symlinks need Developer Mode or admin; a junction does not.
-        let junction = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(to)
-            .arg(from)
+        // Symlinks need Developer Mode or admin; a junction does not. The
+        // paths go in as env vars so no shell ever parses them.
+        let junction = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:SP_LINK -Target $env:SP_TARGET \
+                 -ErrorAction Stop | Out-Null",
+            ])
+            .env("SP_LINK", to)
+            .env("SP_TARGET", from)
             .output()?;
         if !junction.status.success() {
             anyhow::bail!(
@@ -5616,7 +5650,11 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        std::fs::write(source.join("models-store.json"), "sk-ant-user jwt-secret").unwrap();
+        std::fs::write(
+            source.join("models-store.json"),
+            r#"{"anthropic":{"models":[],"etag":"\"v1\""}}"#,
+        )
+        .unwrap();
         std::fs::write(source.join("settings.json"), r#"{"packages":[]}"#).unwrap();
 
         let dest = pipe_agent_dir(&source, "daily", "ollama", Some("jwt-secret")).unwrap();
@@ -5636,9 +5674,20 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
-            ["auth.json", "models.json", "sessions", "settings.json"]
+            [
+                "auth.json",
+                "models-store.json",
+                "models.json",
+                "sessions",
+                "settings.json"
+            ]
         );
-        for name in ["auth.json", "models.json", "settings.json"] {
+        for name in [
+            "auth.json",
+            "models-store.json",
+            "models.json",
+            "settings.json",
+        ] {
             let text = std::fs::read_to_string(dest.join(name)).unwrap();
             assert!(
                 !text.contains("jwt-secret") && !text.contains("sk-ant-user"),
@@ -5688,6 +5737,8 @@ mod tests {
         let mut cmd = tokio::process::Command::new("unused");
         cmd.env("ANTHROPIC_API_KEY", "sk-ant-user");
         cmd.env("OPENROUTER_API_KEY", "or-user");
+        cmd.env("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/token");
+        cmd.env("GOOGLE_CLOUD_PROJECT", "proj");
         isolate_pipe_env(&mut cmd, &source, "daily", "openai-chatgpt", None).unwrap();
         cmd.env("OPENAI_CHATGPT_TOKEN", "chatgpt-oauth");
         let env: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
@@ -5696,6 +5747,8 @@ mod tests {
             "OPENROUTER_API_KEY",
             "OPENAI_API_KEY",
             "AWS_SECRET_ACCESS_KEY",
+            "AWS_WEB_IDENTITY_TOKEN_FILE",
+            "GOOGLE_CLOUD_PROJECT",
         ] {
             assert_eq!(env[std::ffi::OsStr::new(name)], None, "{name}");
         }
@@ -5712,6 +5765,25 @@ mod tests {
             env[std::ffi::OsStr::new("OPENAI_CHATGPT_TOKEN")],
             Some(std::ffi::OsStr::new("chatgpt-oauth"))
         );
+    }
+
+    #[test]
+    fn junction_targets_compare_without_nt_prefix() {
+        for (raw, plain) in [
+            (
+                r"\??\C:\Users\me\pi-config\npm",
+                r"C:\Users\me\pi-config\npm",
+            ),
+            (
+                r"\\?\C:\Users\me\pi-config\npm",
+                r"C:\Users\me\pi-config\npm",
+            ),
+            (r"C:\Users\me\pi-config\npm", r"C:\Users\me\pi-config\npm"),
+            ("/home/me/pi-config/npm", "/home/me/pi-config/npm"),
+            (r"\\?\UNC\host\share\npm", r"\\?\UNC\host\share\npm"),
+        ] {
+            assert_eq!(strip_link_prefix(Path::new(raw)), Path::new(plain), "{raw}");
+        }
     }
 
     #[test]
