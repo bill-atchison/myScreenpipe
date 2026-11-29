@@ -1690,15 +1690,15 @@ struct ResolvedPresetChoice {
     preset: ResolvedPreset,
 }
 
-/// Read the ChatGPT OAuth access token, with auto-refresh if expired.
-///
-/// Primary source: secrets store (`oauth:chatgpt` key in encrypted SQLite DB).
-/// Fallback: legacy `chatgpt-oauth.json` file for pre-migration installs.
 #[cfg(test)]
 thread_local! {
     static CHATGPT_TOKEN_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Read the ChatGPT OAuth access token, with auto-refresh if expired.
+///
+/// Primary source: secrets store (`oauth:chatgpt` key in encrypted SQLite DB).
+/// Fallback: legacy `chatgpt-oauth.json` file for pre-migration installs.
 fn read_chatgpt_oauth_token() -> Option<String> {
     #[cfg(test)]
     CHATGPT_TOKEN_READS.with(|reads| reads.set(reads.get() + 1));
