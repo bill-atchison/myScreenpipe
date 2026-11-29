@@ -15,6 +15,17 @@ use tracing::{debug, error, info, warn};
 
 use crate::transcription::stt::OPENAI_COMPATIBLE_TIMEOUT_SECS;
 
+/// Client for OpenAI-compatible transcription. Fork rule (local_stt): audio
+/// goes only to the configured endpoint, so no redirects and no proxy, which
+/// could otherwise carry a loopback request off the device.
+pub(crate) fn openai_compatible_client() -> reqwest::Result<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(OPENAI_COMPATIBLE_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+}
+
 /// Transcribe audio using an OpenAI-compatible API endpoint.
 ///
 /// This function sends audio data to any server that implements the OpenAI
@@ -69,13 +80,7 @@ pub async fn transcribe_with_openai_compatible(
     // Use provided client or create a new one
     let client = match client {
         Some(c) => c,
-        None => Arc::new(
-            Client::builder()
-                .timeout(std::time::Duration::from_secs(
-                    OPENAI_COMPATIBLE_TIMEOUT_SECS,
-                ))
-                .build()?,
-        ),
+        None => Arc::new(openai_compatible_client()?),
     };
     // Retry transient transport failures and HTTP 429 within the same bounded
     // attempt budget. Rebuild the multipart form for each upload. Rate limits
@@ -413,6 +418,51 @@ mod tests {
         matchers::{method, path},
         Mock, MockServer, ResponseTemplate,
     };
+
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                // A 302 is followed as a GET by default; a streamed multipart
+                // body is never replayed, so 307/308 can't test this.
+                ResponseTemplate::new(302)
+                    .insert_header("location", "/elsewhere/v1/audio/transcriptions"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/elsewhere/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "leaked"})),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+        for client in [
+            None,
+            Some(crate::OpenAICompatibleConfig::default().get_or_create_client()),
+        ] {
+            let result = transcribe_with_openai_compatible(
+                client,
+                &server.uri(),
+                None,
+                "whisper-1",
+                &[0.0; 160],
+                "test",
+                16000,
+                vec![],
+                &[],
+                None,
+                true,
+            )
+            .await;
+            assert!(
+                result.is_err(),
+                "a redirect must not be followed: {result:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn rate_limits_back_off_then_recover_without_error_logs() {

@@ -241,6 +241,68 @@ mod tests {
         assert_eq!(warns + debugs, 6);
     }
 
+    // Loads the real Whisper model, so it only runs where the model is cached.
+    #[tokio::test]
+    async fn public_stt_never_calls_deepgram() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        if crate::transcription::whisper::model::get_cached_whisper_model_path(
+            &LOCAL_FALLBACK_ENGINE,
+        )
+        .is_none()
+        {
+            eprintln!("skipping: {LOCAL_FALLBACK_ENGINE} is not in the HF cache");
+            return;
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": {"channels": [{"alternatives": [{"transcript": "sent to cloud"}]}]}
+            })))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let whisper = crate::TranscriptionEngine::new(
+            Arc::new(LOCAL_FALLBACK_ENGINE),
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+        .expect("whisper engine");
+        let mut state = whisper
+            .whisper_context()
+            .expect("whisper context")
+            .create_state()
+            .expect("whisper state");
+        // Loud enough to pass Deepgram's silence skip.
+        let audio: Vec<f32> = (0..16_000).map(|n| (n as f32 * 0.05).sin() * 0.2).collect();
+
+        let text = crate::stt(
+            &audio,
+            16_000,
+            "test",
+            Arc::new(AudioTranscriptionEngine::Deepgram),
+            Some(
+                crate::transcription::deepgram::DeepgramTranscriptionConfig {
+                    endpoint: format!("{}/v1/listen", server.uri()),
+                    auth_token: "test".into(),
+                    auth_header_prefix: "Bearer",
+                },
+            ),
+            None,
+            vec![screenpipe_core::Language::English],
+            &mut state,
+            &[],
+            None,
+        )
+        .await
+        .unwrap_or_default();
+
+        assert_ne!(text, "sent to cloud");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn audio_manager_options_record_locally_with_cloud_settings() {
         let dir = tempfile::tempdir().unwrap();

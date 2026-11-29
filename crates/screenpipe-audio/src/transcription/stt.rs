@@ -97,11 +97,7 @@ impl OpenAICompatibleConfig {
             client.clone()
         } else {
             let client = Arc::new(
-                Client::builder()
-                    .timeout(std::time::Duration::from_secs(
-                        OPENAI_COMPATIBLE_TIMEOUT_SECS,
-                    ))
-                    .build()
+                crate::transcription::openai_compatible::batch::openai_compatible_client()
                     .expect("failed to create reqwest client"),
             );
             self.client = Some(client.clone());
@@ -155,6 +151,14 @@ pub async fn stt(
     vocabulary: &[VocabularyEntry],
     alternate_stt: Option<AlternateSttEngine>,
 ) -> Result<String> {
+    // Fork rule: public entry point (stt_sync delegates here), so a direct
+    // caller can't reach a cloud engine either.
+    let audio_transcription_engine = crate::local_stt::local_only_engine(
+        audio_transcription_engine,
+        openai_compatible_config
+            .as_ref()
+            .map(|c| c.endpoint.as_str()),
+    );
     let transcription: Result<String> = if *audio_transcription_engine
         == AudioTranscriptionEngine::Disabled
     {
