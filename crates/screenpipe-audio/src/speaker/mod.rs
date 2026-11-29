@@ -18,6 +18,8 @@ pub fn create_session<P: AsRef<Path>>(path: P) -> Result<ort::session::Session> 
 /// and per-shape memory patterns. Neither path changes the input tensor.
 pub(crate) fn create_embedding_session<P: AsRef<Path>>(path: P) -> Result<ort::session::Session> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    spawn_stale_coreml_cleanup();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let kind = {
         let version = crate::core::process_tap::macos_version_string();
         let kind = embedding_provider_for_macos(version.as_deref());
@@ -65,6 +67,71 @@ fn with_coreml_fallback<T>(mut build: impl FnMut(SessionKind) -> Result<T>) -> R
             build(SessionKind::EmbeddingCpu)
         }
     }
+}
+
+/// ORT deletes its compiled `.mlmodelc` folders only when the session drops,
+/// and the app quits without dropping it, so every launch leaked ~165 folders
+/// (~30 MB) in `$TMPDIR`. Remove the ones whose owning process is gone. Runs
+/// off-thread: audio boot waits on the session build and must not wait on this.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn spawn_stale_coreml_cleanup() {
+    let spawned = std::thread::Builder::new()
+        .name("coreml-tmp-cleanup".into())
+        .spawn(|| {
+            // EPERM means alive under another user; only ESRCH is dead.
+            let alive = |pid: i32| {
+                let rc = unsafe { libc::kill(pid, 0) };
+                rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+            };
+            let stale = match stale_coreml_dirs(&std::env::temp_dir(), std::process::id(), alive)
+            {
+                Ok(stale) => stale,
+                Err(e) => {
+                    tracing::debug!(error = %e, "coreml temp cleanup: read_dir failed");
+                    return;
+                }
+            };
+            let removed = stale
+                .iter()
+                .filter(|path| match std::fs::remove_dir_all(path) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::debug!(error = %e, path = %path.display(), "coreml temp cleanup: remove failed");
+                        false
+                    }
+                })
+                .count();
+            tracing::info!(removed, "removed stale CoreML compiled-model temp folders");
+        });
+    if let Err(e) = spawned {
+        tracing::debug!(error = %e, "coreml temp cleanup: thread spawn failed");
+    }
+}
+
+/// Entries of `dir` named `onnxruntime-<uuid>-<pid>-<hex>.model.mlmodelc`
+/// whose pid is neither `own_pid` nor alive. Unparseable names are kept.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn stale_coreml_dirs(
+    dir: &Path,
+    own_pid: u32,
+    alive: impl Fn(i32) -> bool,
+) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut stale = Vec::new();
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("onnxruntime-")?.strip_suffix(".mlmodelc"))
+            .and_then(|n| n.rsplitn(3, '-').nth(1)?.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        // pid <= 0 would make kill() target process groups; never treat as dead.
+        if pid > 0 && pid as u32 != own_pid && !alive(pid) {
+            stale.push(entry.path());
+        }
+    }
+    Ok(stale)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,6 +297,37 @@ pub mod segment;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn stale_coreml_dirs_selects_only_dead_pids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let own = std::process::id();
+        let dead = 999_999;
+        let name = |pid: &str| {
+            format!(
+                "onnxruntime-01A6CA43-5D81-4025-BF76-5CA10206A646-{pid}-000000FAE0145AE9.model.mlmodelc"
+            )
+        };
+        for n in [
+            name(&own.to_string()),
+            name(&dead.to_string()),
+            name("1"),
+            name("notapid"),
+            name("0"),
+            "onnxruntime-garbage.mlmodelc".to_string(),
+            format!("other-01A6CA43-{dead}-0.model.mlmodelc"),
+            format!("onnxruntime-01A6CA43-5D81-4025-BF76-5CA10206A646-{dead}-0.model"),
+        ] {
+            std::fs::create_dir(tmp.path().join(n)).unwrap();
+        }
+        // Only `dead` is reported dead; pid 1 and our own pid stay.
+        let stale = stale_coreml_dirs(tmp.path(), own, |pid| pid != dead).unwrap();
+        assert_eq!(stale, vec![tmp.path().join(name(&dead.to_string()))]);
+        // Our own pid is never selected, even if the liveness probe misreports it.
+        let stale = stale_coreml_dirs(tmp.path(), own, |pid| pid == 1).unwrap();
+        assert_eq!(stale, vec![tmp.path().join(name(&dead.to_string()))]);
+    }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
