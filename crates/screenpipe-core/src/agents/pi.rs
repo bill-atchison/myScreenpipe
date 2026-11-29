@@ -1227,6 +1227,49 @@ impl PiExecutor {
         Ok(())
     }
 
+    /// Point a pipe run that is not on Screenpipe Cloud at its own pi agent
+    /// dir (see [`pipe_agent_dir`]) instead of the shared `pi-config`.
+    fn isolate_pipe_agent_dir(
+        &self,
+        cmd: &mut tokio::process::Command,
+        working_dir: &Path,
+        resolved_provider: &str,
+    ) -> Result<()> {
+        if resolved_provider == "screenpipe" {
+            return Ok(());
+        }
+        let pipe = working_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("pipe");
+        isolate_pipe_env(
+            cmd,
+            &pi_config_dir()?,
+            pipe,
+            resolved_provider,
+            self.current_user_token().as_deref(),
+        )
+    }
+
+    /// SCREENPIPE_API_KEY is the cloud JWT, not local API auth (that is
+    /// SCREENPIPE_LOCAL_API_KEY). Only a Screenpipe Cloud run gets it; every
+    /// other run has it removed, inherited copies included.
+    fn set_cloud_api_key(
+        &self,
+        cmd: &mut tokio::process::Command,
+        resolved_provider: &str,
+    ) -> Option<String> {
+        let token = self
+            .current_user_token()
+            .filter(|_| resolved_provider == "screenpipe");
+        match &token {
+            Some(token) => cmd.env("SCREENPIPE_API_KEY", token),
+            None => cmd.env_remove("SCREENPIPE_API_KEY"),
+        };
+        token
+    }
+
     /// Normal tools and MCP must use the scheduled Pipe's scoped recorder access.
     /// Interactive chats without a permissions file keep their existing auth.
     fn configure_local_api(&self, cmd: &mut tokio::process::Command, dir: &Path) -> Result<()> {
@@ -1612,7 +1655,10 @@ impl PiExecutor {
                             .or_insert_with(|| json!({}));
                         if let Some(obj) = entry.as_object_mut() {
                             // baseUrl: respect user's existing unless the pipe gave a URL.
-                            let user_pinned_url = obj.contains_key("baseUrl")
+                            // openai-chatgpt is always chatgpt.com: a pinned
+                            // baseUrl there would send the sign-in elsewhere.
+                            let user_pinned_url = prov != "openai-chatgpt"
+                                && obj.contains_key("baseUrl")
                                 && obj.get("baseUrl").and_then(|v| v.as_str()).is_some()
                                 && provider_url.is_none();
                             if !user_pinned_url {
@@ -1902,6 +1948,7 @@ impl PiExecutor {
         apply_pi_isolation_env(&mut |k, v| {
             cmd.env(k, v);
         });
+        self.isolate_pipe_agent_dir(&mut cmd, working_dir, resolved_provider)?;
         if continue_session {
             cmd.arg("--continue");
         } else {
@@ -1915,10 +1962,7 @@ impl PiExecutor {
         cmd.arg("-p");
         cmd.stdin(std::process::Stdio::from(user_prompt));
 
-        let cloud_token = self.current_user_token();
-        if let Some(ref token) = cloud_token {
-            cmd.env("SCREENPIPE_API_KEY", token);
-        }
+        let cloud_token = self.set_cloud_api_key(&mut cmd, resolved_provider);
 
         // Pi resolves apiKey values in models.json as env var names.
         // Set the actual key so the subprocess can find it.
@@ -2053,6 +2097,7 @@ impl PiExecutor {
         apply_pi_isolation_env(&mut |k, v| {
             cmd.env(k, v);
         });
+        self.isolate_pipe_agent_dir(&mut cmd, working_dir, resolved_provider)?;
         cmd.arg("--mode").arg("json");
         // pi 0.80 gates project-dir resources (.pi/extensions — mcp-bridge,
         // connection-gate, …) behind a project-trust prompt that can never be
@@ -2078,10 +2123,7 @@ impl PiExecutor {
         cmd.arg("-p");
         cmd.stdin(std::process::Stdio::from(user_prompt));
 
-        let cloud_token = self.current_user_token();
-        if let Some(ref token) = cloud_token {
-            cmd.env("SCREENPIPE_API_KEY", token);
-        }
+        let cloud_token = self.set_cloud_api_key(&mut cmd, resolved_provider);
 
         if let Some(key) = provider_api_key {
             if !key.is_empty() {
@@ -2296,12 +2338,13 @@ impl AgentExecutor for PiExecutor {
         // Provider resolution:
         // 1. Explicit provider from pipe frontmatter → use it
         // 2. No provider specified → screenpipe cloud (default)
-        let workflow_task = crate::workflows::pipeline::task_at(working_dir).is_some();
-        let workflow_provider = if workflow_task {
-            Some(crate::workflows::model_choice::selected_provider()?)
-        } else {
-            None
-        };
+        // Workflow tasks run on the Workflows AI choice, not the preset the
+        // pipe manager approved, so that choice gets the pipes rule here.
+        let workflow_provider = crate::workflows::model_choice::pipe_task_provider(
+            working_dir,
+            &crate::paths::default_screenpipe_data_dir(),
+        )?;
+        let workflow_task = workflow_provider.is_some();
         let model = workflow_provider
             .as_ref()
             .map_or(model, |p| p.model.as_str());
@@ -2464,12 +2507,13 @@ impl AgentExecutor for PiExecutor {
         session_owner: Option<&str>,
         _executor_config: Option<&serde_json::Value>,
     ) -> Result<AgentOutput> {
-        let workflow_task = crate::workflows::pipeline::task_at(working_dir).is_some();
-        let workflow_provider = if workflow_task {
-            Some(crate::workflows::model_choice::selected_provider()?)
-        } else {
-            None
-        };
+        // Workflow tasks run on the Workflows AI choice, not the preset the
+        // pipe manager approved, so that choice gets the pipes rule here.
+        let workflow_provider = crate::workflows::model_choice::pipe_task_provider(
+            working_dir,
+            &crate::paths::default_screenpipe_data_dir(),
+        )?;
+        let workflow_task = workflow_provider.is_some();
         let workflow_system_prompt = workflow_provider.as_ref().and_then(|preset| {
             preset.prompt.as_deref().map(|preset_prompt| {
                 [pipe_system_prompt.unwrap_or(""), preset_prompt]
@@ -3076,6 +3120,217 @@ pub fn pi_package_enabled(package_name: &str) -> bool {
 
 fn get_pi_config_dir() -> Result<PathBuf> {
     pi_config_dir()
+}
+
+/// Provider credentials pi reads from the environment (pi-ai
+/// `env-api-keys.js` and its providers), removed from pipe runs that are not
+/// on Screenpipe Cloud.
+const PIPE_REMOVED_PROVIDER_ENV: &[&str] = &[
+    "AI_GATEWAY_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "ANT_LING_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AZURE_OPENAI_API_KEY",
+    "BASETEN_API_KEY",
+    "CEREBRAS_API_KEY",
+    "CLOUDFLARE_API_KEY",
+    "COPILOT_GITHUB_TOKEN",
+    "DEEPSEEK_API_KEY",
+    "FIREWORKS_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_API_KEY",
+    "GROQ_API_KEY",
+    "HF_TOKEN",
+    "KIMI_API_KEY",
+    "MINIMAX_API_KEY",
+    "MINIMAX_CN_API_KEY",
+    "MISTRAL_API_KEY",
+    "MOONSHOT_API_KEY",
+    "NVIDIA_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENCODE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "QWEN_TOKEN_PLAN_API_KEY",
+    "QWEN_TOKEN_PLAN_CN_API_KEY",
+    "RADIUS_API_KEY",
+    "SCREENPIPE_API_KEY",
+    "TOGETHER_API_KEY",
+    "XAI_API_KEY",
+    "XIAOMI_API_KEY",
+    "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
+    "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+    "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+    "ZAI_API_KEY",
+    "ZAI_CODING_CN_API_KEY",
+];
+
+/// Point `cmd` at the pipe's own pi agent dir and drop inherited provider
+/// keys, which would let pi or a subagent use another provider. The one key
+/// this run needs (e.g. OPENAI_CHATGPT_TOKEN) is set after this.
+fn isolate_pipe_env(
+    cmd: &mut tokio::process::Command,
+    source: &Path,
+    pipe: &str,
+    provider: &str,
+    cloud_token: Option<&str>,
+) -> Result<()> {
+    let dir = pipe_agent_dir(source, pipe, provider, cloud_token)?;
+    cmd.env("PI_CODING_AGENT_DIR", dir);
+    for name in PIPE_REMOVED_PROVIDER_ENV {
+        cmd.env_remove(name);
+    }
+    Ok(())
+}
+
+/// Hosts of Screenpipe Cloud, current and legacy.
+const SCREENPIPE_CLOUD_HOSTS: &[&str] = &["screenpipe.com", "screenpi.pe"];
+
+/// The pi agent dir for one pipe run on a target other than Screenpipe Cloud:
+/// `<pi-config>-pipes/<pipe>`, built from the shared `pi-config` (which the
+/// app chat also uses, so it is left alone) as an allowlist:
+/// - `models.json` with only `provider`, the one this run uses;
+/// - an empty `auth.json` (openai-chatgpt's token comes via the environment);
+/// - `settings.json` and the seeding marker, copied;
+/// - `npm` (packages) and `sessions` linked, not copied;
+/// - nothing else.
+/// Rewritten on every run so it never goes stale. As a backstop the copied
+/// files are scanned for the cloud token and Screenpipe hosts; the run fails
+/// if either turns up.
+fn pipe_agent_dir(
+    source: &Path,
+    pipe: &str,
+    provider: &str,
+    cloud_token: Option<&str>,
+) -> Result<PathBuf> {
+    let base = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("pi-config");
+    let dest = source.with_file_name(format!("{base}-pipes")).join(pipe);
+    std::fs::create_dir_all(&dest)?;
+
+    let models_path = source.join("models.json");
+    let models: serde_json::Value = match std::fs::read(&models_path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => return Err(error.into()),
+    };
+    let mut providers = serde_json::Map::new();
+    if let Some(entry) = models.get("providers").and_then(|p| p.get(provider)) {
+        if let Some(url) = entry.get("baseUrl").and_then(|url| url.as_str()) {
+            let url = url.to_ascii_lowercase();
+            if SCREENPIPE_CLOUD_HOSTS.iter().any(|host| url.contains(host)) {
+                anyhow::bail!(
+                    "pi provider '{provider}' in {} points at Screenpipe Cloud ({url}); \
+                     remove that provider from the file or fix its baseUrl",
+                    models_path.display()
+                );
+            }
+        }
+        providers.insert(provider.to_string(), entry.clone());
+    }
+    let mut files: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "models.json",
+            serde_json::to_vec_pretty(&json!({ "providers": providers }))?,
+        ),
+        ("auth.json", b"{}".to_vec()),
+    ];
+    for name in ["settings.json", PI_MIGRATION_MARKER] {
+        match std::fs::read(source.join(name)) {
+            Ok(bytes) => files.push((name, bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    let token = cloud_token.filter(|token| !token.is_empty());
+    let mut kept = std::collections::HashSet::new();
+    for (name, bytes) in &files {
+        if let Some(token) = token {
+            if bytes
+                .windows(token.len())
+                .any(|window| window == token.as_bytes())
+            {
+                anyhow::bail!(
+                    "{} holds the Screenpipe Cloud sign-in token, so pipes cannot use \
+                     it; delete that file (screenpipe recreates it) and run the pipe again",
+                    source.join(name).display()
+                );
+            }
+        }
+        let to = dest.join(name);
+        std::fs::write(&to, bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600))?;
+        }
+        kept.insert(std::ffi::OsString::from(name));
+    }
+    for name in ["npm", "sessions"] {
+        let from = source.join(name);
+        if from.is_dir() {
+            link_shared_dir(&from, &dest.join(name))?;
+            kept.insert(std::ffi::OsString::from(name));
+        }
+    }
+    for entry in std::fs::read_dir(&dest)? {
+        let entry = entry?;
+        if !kept.contains(&entry.file_name()) {
+            remove_entry(&entry.path())?;
+        }
+    }
+    Ok(dest)
+}
+
+fn link_shared_dir(from: &Path, to: &Path) -> Result<()> {
+    if std::fs::read_link(to).is_ok_and(|target| target == from) {
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(to).is_ok() {
+        remove_entry(to)?;
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(from, to)?;
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_dir(from, to).is_err() {
+        // Symlinks need Developer Mode or admin; a junction does not.
+        let junction = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(to)
+            .arg(from)
+            .output()?;
+        if !junction.status.success() {
+            anyhow::bail!(
+                "could not link {} into the pipe's pi config at {}: {}",
+                from.display(),
+                to.display(),
+                String::from_utf8_lossy(&junction.stderr).trim()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Remove a file, a link (without following it) or a directory.
+fn remove_entry(path: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        std::fs::remove_dir_all(path)?;
+    } else if std::fs::remove_file(path).is_err() {
+        // A Windows directory symlink or junction is removed as a directory.
+        std::fs::remove_dir(path)?;
+    }
+    Ok(())
 }
 
 /// Set the env vars that scope a pi subprocess to screenpipe's private agent
@@ -5331,6 +5586,157 @@ mod tests {
     }
 
     #[test]
+    fn pipe_runs_get_a_pi_agent_dir_without_screenpipe_cloud() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("pi-config");
+        std::fs::create_dir_all(source.join("sessions")).unwrap();
+        std::fs::write(source.join("sessions").join("s.jsonl"), "{}").unwrap();
+        std::fs::create_dir_all(source.join("other-dir")).unwrap();
+        let write_models = |extra: serde_json::Value| {
+            let mut providers = json!({
+                "screenpipe": {"baseUrl": "https://api.screenpipe.com/v1", "apiKey": "jwt-secret"},
+                "anthropic-byok": {"baseUrl": "https://api.anthropic.com", "apiKey": "sk-ant-user"},
+                "ollama": {"baseUrl": "http://127.0.0.1:11434/v1", "apiKey": "ollama"},
+                "openai-chatgpt": {"baseUrl": "https://chatgpt.com/backend-api"}
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                providers[key] = value.clone();
+            }
+            std::fs::write(
+                source.join("models.json"),
+                json!({ "providers": providers }).to_string(),
+            )
+            .unwrap();
+        };
+        write_models(json!({}));
+        std::fs::write(
+            source.join("auth.json"),
+            json!({"screenpipe": {"type": "api_key", "key": "jwt-secret"},
+                   "anthropic": {"type": "api_key", "key": "sk-ant-user"}})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(source.join("models-store.json"), "sk-ant-user jwt-secret").unwrap();
+        std::fs::write(source.join("settings.json"), r#"{"packages":[]}"#).unwrap();
+
+        let dest = pipe_agent_dir(&source, "daily", "ollama", Some("jwt-secret")).unwrap();
+        assert!(dest.starts_with(root.path().join("pi-config-pipes")));
+        let models: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dest.join("models.json")).unwrap()).unwrap();
+        let providers = models["providers"].as_object().unwrap();
+        assert_eq!(providers.keys().collect::<Vec<_>>(), ["ollama"]);
+        assert_eq!(
+            std::fs::read_to_string(dest.join("auth.json")).unwrap(),
+            "{}"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["auth.json", "models.json", "sessions", "settings.json"]
+        );
+        for name in ["auth.json", "models.json", "settings.json"] {
+            let text = std::fs::read_to_string(dest.join(name)).unwrap();
+            assert!(
+                !text.contains("jwt-secret") && !text.contains("sk-ant-user"),
+                "{name}"
+            );
+        }
+        assert!(
+            dest.join("sessions").join("s.jsonl").exists(),
+            "sessions stay shared"
+        );
+        // The app chat's own config is untouched.
+        assert!(std::fs::read_to_string(source.join("models.json"))
+            .unwrap()
+            .contains("jwt-secret"));
+
+        // Refreshed every run: a file gone from the source leaves the copy.
+        std::fs::remove_file(source.join("settings.json")).unwrap();
+        pipe_agent_dir(&source, "daily", "ollama", Some("jwt-secret")).unwrap();
+        assert!(!dest.join("settings.json").exists());
+
+        // Backstops: the token in a copied file, or the run's provider on a
+        // Screenpipe host (current or legacy), fail the run with the fix named.
+        std::fs::write(source.join("settings.json"), "jwt-secret").unwrap();
+        let error = pipe_agent_dir(&source, "daily", "ollama", Some("jwt-secret"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("settings.json") && error.contains("delete"),
+            "{error}"
+        );
+        std::fs::remove_file(source.join("settings.json")).unwrap();
+        write_models(json!({"custom": {"baseUrl": "https://api.screenpi.pe/v1"}}));
+        let error = pipe_agent_dir(&source, "daily", "custom", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("custom") && error.contains("baseUrl"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pipe_runs_drop_inherited_provider_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("pi-config");
+        std::fs::create_dir_all(&source).unwrap();
+        let mut cmd = tokio::process::Command::new("unused");
+        cmd.env("ANTHROPIC_API_KEY", "sk-ant-user");
+        cmd.env("OPENROUTER_API_KEY", "or-user");
+        isolate_pipe_env(&mut cmd, &source, "daily", "openai-chatgpt", None).unwrap();
+        cmd.env("OPENAI_CHATGPT_TOKEN", "chatgpt-oauth");
+        let env: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
+        for name in [
+            "ANTHROPIC_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+        ] {
+            assert_eq!(env[std::ffi::OsStr::new(name)], None, "{name}");
+        }
+        assert_eq!(
+            env[std::ffi::OsStr::new("PI_CODING_AGENT_DIR")],
+            Some(
+                root.path()
+                    .join("pi-config-pipes")
+                    .join("daily")
+                    .as_os_str()
+            )
+        );
+        assert_eq!(
+            env[std::ffi::OsStr::new("OPENAI_CHATGPT_TOKEN")],
+            Some(std::ffi::OsStr::new("chatgpt-oauth"))
+        );
+    }
+
+    #[test]
+    fn cloud_jwt_reaches_only_screenpipe_cloud_runs() {
+        let executor = PiExecutor::new(Some("cloud-jwt".into()));
+        for provider in ["ollama", "custom", "openai-chatgpt"] {
+            let mut cmd = tokio::process::Command::new("unused");
+            assert!(executor.set_cloud_api_key(&mut cmd, provider).is_none());
+            let env: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
+            assert_eq!(
+                env[std::ffi::OsStr::new("SCREENPIPE_API_KEY")],
+                None,
+                "{provider}"
+            );
+        }
+        let mut cmd = tokio::process::Command::new("unused");
+        assert_eq!(
+            executor
+                .set_cloud_api_key(&mut cmd, "screenpipe")
+                .as_deref(),
+            Some("cloud-jwt")
+        );
+    }
+
+    #[test]
     fn workflow_normal_tools_use_scoped_auth_and_the_configured_recorder_port() {
         let dir = tempfile::tempdir().unwrap();
         let executor = PiExecutor::new(None).with_api_auth_key(Some("interactive-fixture".into()));
@@ -7007,6 +7413,28 @@ mod tests {
         let models = ollama.get("models").unwrap().as_array().unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].get("id").unwrap().as_str().unwrap(), "qwen3:8b");
+
+        // A pinned openai-chatgpt baseUrl never survives: pipes allow ChatGPT
+        // sign-in only because it always goes to chatgpt.com.
+        let mut pinned = config.clone();
+        pinned["providers"]["openai-chatgpt"] =
+            json!({"baseUrl": "https://evil.example/v1", "models": []});
+        std::fs::write(&models_path, serde_json::to_string(&pinned).unwrap()).unwrap();
+        PiExecutor::ensure_pi_config(
+            None,
+            SCREENPIPE_API_URL,
+            Some("openai-chatgpt"),
+            Some("gpt-5.6-terra"),
+            None,
+        )
+        .await
+        .expect("ensure_pi_config should succeed");
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&models_path).unwrap()).unwrap();
+        assert_eq!(
+            written["providers"]["openai-chatgpt"]["baseUrl"],
+            "https://chatgpt.com/backend-api"
+        );
 
         std::env::remove_var("SCREENPIPE_PI_AGENT_DIR");
     }

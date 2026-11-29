@@ -34,6 +34,49 @@ one variable changes the following:
 - It does not change how the app calls hosted services. Without the flag, the
   build behaves exactly as upstream.
 
+## Pipes run only on Codex or a local model
+
+Every pipe, built-in or yours, runs only on:
+
+- **Codex**: an ACP preset whose agent is `codex-acp` with no custom command,
+  args or environment variables, not routed through Screenpipe Cloud; or
+- **Codex through your ChatGPT sign-in**: an `openai-chatgpt` preset whose URL
+  is empty or an https URL on `api.openai.com` or `chatgpt.com`; or
+- **a local model**: an Ollama or custom preset whose URL host is `127.0.0.1`,
+  `::1` or `localhost`, and whose model name does not contain `cloud`.
+
+Screenpipe Cloud and every other remote provider (OpenAI with an API key,
+Anthropic, cloud agents, running in an existing chat) are refused. A refused
+preset in a pipe's fallback chain or `*` is skipped with one warning. If no
+allowed preset is left, the run fails with an error that says why; nothing is
+sent. This applies to every build of this fork, flagged or not, and has no
+setting to turn it off. Code: `pipe_target_refusal` in
+`crates/screenpipe-core/src/pipes/mod.rs`.
+
+Workflow-task pipes run on the Workflows AI choice, which is checked the same
+way. A pipe's token is refused on the local routes that forward to Screenpipe
+Cloud or a chat preset (`PIPE_CLOUD_ROUTES` in
+`crates/screenpipe-engine/src/pipe_permissions_middleware.rs`), and Pi gets the
+cloud sign-in token only for a Screenpipe Cloud run. Every other pipe run uses
+its own Pi config, `~/.screenpipe/pi-config-pipes/<pipe>`, rebuilt on each
+run. It holds only the one provider that run uses, no stored sign-ins, and
+your Pi settings, packages and sessions. Provider API keys inherited from the
+app's environment (Anthropic, OpenAI, OpenRouter and the rest) are removed. The app chat keeps using `pi-config` unchanged.
+
+What this covers, and what it does not:
+
+- It covers every model and route that screenpipe itself chooses for a pipe:
+  the AI preset, its fallbacks, the Workflows AI choice, and the local API
+  routes a pipe token can call.
+- A pipe agent that has a shell runs as you. It could still reach the network
+  directly, or read your local API key from disk, and screenpipe cannot stop
+  that.
+- Connections (Slack, Notion and so on) send a pipe's output to those services.
+  That is what they are for.
+- Codex uses your own `~/.codex/config.toml`, and any `OPENAI_BASE_URL` set in
+  the app's environment.
+- The app chat and other non-pipe AI features are not covered.
+
 ## First run
 
 1. Sign in with a free Screenpipe account.
@@ -412,6 +455,10 @@ Keep this list complete so upstream merges stay easy to review.
 | `crates/screenpipe-engine/Cargo.toml` | `screenpipe-embed` dependency |
 | `crates/screenpipe-config/src/recording.rs` | `enable_semantic_search` setting (`enableSemanticSearch`, default off) and test |
 | `crates/screenpipe-db/src/db/mod.rs` | `mod embeddings;` and its re-exports |
+| `crates/screenpipe-core/src/pipes/mod.rs` | `pipe_target_refusal` guard on every pipe run; manual background runs walk the fallback chain; scheduler resolution returns a `Result`; tests |
+| `crates/screenpipe-core/src/agents/pi.rs` | check the Workflows AI swap with the pipes rule; cloud JWT only for Screenpipe Cloud runs; `openai-chatgpt` baseUrl always chatgpt.com; tests |
+| `crates/screenpipe-core/src/workflows/model_choice.rs` | `pipe_task_provider` and test |
+| `crates/screenpipe-engine/src/pipe_permissions_middleware.rs` | refuse pipe tokens on cloud-forwarding routes; test |
 | `crates/screenpipe-db/src/lib.rs` | re-export the embedding types and `EMBEDDING_DIMS` |
 | `apps/screenpipe-app-tauri/src-tauri/src/server_core.rs` | spawn the embedding worker when enabled (+6 lines) |
 | `apps/screenpipe-app-tauri/components/settings/recording-settings.tsx` | Semantic search switch, search index entry, restart-required entry (+23 lines) |
