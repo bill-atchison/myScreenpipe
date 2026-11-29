@@ -1,6 +1,7 @@
 // screenpipe — AI that knows everything you've seen, said, or heard
 // https://screenpipe.com
 import { desktopQuestionnaireVoice } from "./questionnaire-voice";
+import { isPersonalBuild } from "@/lib/personal-build";
 import { workflowModelPreference } from "./model-choice";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
@@ -160,7 +161,9 @@ export const desktopWorkflowsPlatform: WorkflowsPlatform = {
   analyzeCapturedWork: (days, options) => analyzeCapturedWork(days, options?.workProfile),
   loadCapturedWork: (_days, options) => browserPreview ? loadSavedAnalysis() : loadScheduledCatalog(options?.signal),
   saveCapturedWork: (analysis) => browserPreview ? saveAnalysis(analysis) : saveWorkflowCorrections(analysis),
-  ...(!browserPreview ? { saveWorkflowEdits, saveWorkflowAnswers, questionnaireVoice: desktopQuestionnaireVoice, managesAnalysis: true, ensureAnalysisTask: ensureWorkflowTask,
+  ...(!browserPreview ? { saveWorkflowEdits, saveWorkflowAnswers,
+    // Personal build: no voice button; live voice is a cloud realtime model (PERSONAL.md).
+    ...(isPersonalBuild() ? {} : { questionnaireVoice: desktopQuestionnaireVoice }), managesAnalysis: true, ensureAnalysisTask: ensureWorkflowTask,
     startAnalysisJob: startWorkflowJob, getAnalysisJob: getWorkflowJob,
     getLatestAnalysisJob: latestWorkflowJob, cancelAnalysisJob: stopWorkflowJob,
     subscribeAnalysisActivity: subscribeWorkflowActivity } : {}),

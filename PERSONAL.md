@@ -98,8 +98,10 @@ override) and `/v1/audio/transcriptions`.
 Like the pipe guard, the engine rule applies to every build of this fork, flagged
 or not, with no setting to turn it off. Code: `crates/screenpipe-audio/src/local_stt.rs`,
 applied where audio options are built (`AudioManagerBuilder::build_options`), in
-the engine factory (`TranscriptionEngine::new`), for each live meeting session
-and for retranscribe requests.
+the engine factory (`TranscriptionEngine::new`), in the public `stt()` /
+`stt_sync()` functions, for each live meeting session and for retranscribe
+requests. The OpenAI-compatible client follows no redirects and ignores proxy
+settings, so a loopback endpoint cannot hand the audio to another host.
 
 Recording never waits on this. If the Whisper model is not downloaded yet,
 audio is still saved and is transcribed once the model is there.
@@ -109,7 +111,17 @@ Cloud transcription (`applyProCloudAudioDefaults`), and Settings > Recording
 hides the cloud engine and live provider choices. When it loads settings it
 rewrites a saved cloud engine to `whisper-large-v3-turbo-quantized` and a saved
 cloud live provider to `selected-engine` (`applyPersonalLocalAudio`), so
-Settings shows what actually runs.
+Settings shows what actually runs; an OpenAI-compatible engine whose endpoint is
+not on loopback is rewritten to Whisper too.
+
+The app's own microphone features in a personal build:
+
+- Chat dictation sends the clip to the local API (`POST /v1/audio/transcriptions`),
+  which transcribes it with the local engine, instead of Screenpipe Cloud
+  (`lib/chat/composer-dictation.ts`). It never falls back to the cloud.
+- Workflow questionnaire voice streams to a cloud realtime model, so it is off:
+  no voice button, and `connect` refuses (`lib/workflows/questionnaire-voice.ts`,
+  `lib/workflows/desktop-platform.ts`).
 
 Limits:
 
@@ -122,6 +134,9 @@ Limits:
   with it.
 - An unflagged build still offers the cloud choices in Settings, and a paid
   account is still switched to them; the engine then runs local Whisper anyway.
+  Its chat dictation and questionnaire voice still use Screenpipe Cloud.
+- On a CPU without AVX2 (Whisper's requirement on x86-64) the fallback can't
+  run, so transcription is off; audio is still recorded.
 
 ## First run
 
@@ -515,6 +530,10 @@ Keep this list complete so upstream merges stay easy to review.
 | `crates/screenpipe-audio/src/meeting_streaming/controller.rs` | `effective_streaming_config` passes through `local_only_meeting_config`; two cloud-escalation tests replaced |
 | `crates/screenpipe-engine/src/routes/retranscribe.rs` | both handlers resolve the engine through `local_engine_for_request`; test |
 | `apps/screenpipe-app-tauri/lib/hooks/use-settings.tsx` | `applyProCloudAudioDefaults` exported, skipped in a personal build; `applyPersonalLocalAudio` rewrites saved cloud audio choices on load |
+| `apps/screenpipe-app-tauri/lib/chat/composer-dictation.ts` (+ test) | personal build: dictation goes to the local `/v1/audio/transcriptions` |
+| `apps/screenpipe-app-tauri/lib/workflows/questionnaire-voice.ts` (+ test), `desktop-platform.ts` | personal build: no questionnaire voice |
+| `crates/screenpipe-audio/src/transcription/stt.rs` | `stt()` runs `local_only_engine`; client from `openai_compatible_client` |
+| `crates/screenpipe-audio/src/transcription/openai_compatible/batch.rs` | `openai_compatible_client`: no redirects, no proxy; test |
 | `crates/screenpipe-engine/src/pipes_api.rs` | run/stop tests use a Codex ACP preset so the pipe guard allows them |
 | `apps/screenpipe-app-tauri/components/settings/recording-settings.tsx` | personal build hides cloud engine and live provider choices, with notes |
 | `Cargo.lock`, `apps/screenpipe-app-tauri/src-tauri/Cargo.lock` | new dependencies of `screenpipe-embed` |
@@ -531,4 +550,5 @@ Files added by this fork (not upstream): `PERSONAL.md`,
 `crates/screenpipe-db/src/migrations/20261126120000_text_embeddings.sql`,
 `crates/screenpipe-audio/src/local_stt.rs`,
 `apps/screenpipe-app-tauri/lib/personal-build.ts`,
-`apps/screenpipe-app-tauri/lib/hooks/__tests__/personal-cloud-audio-defaults.test.ts`.
+`apps/screenpipe-app-tauri/lib/hooks/__tests__/personal-cloud-audio-defaults.test.ts`,
+`apps/screenpipe-app-tauri/lib/workflows/desktop-platform-personal.test.ts`.

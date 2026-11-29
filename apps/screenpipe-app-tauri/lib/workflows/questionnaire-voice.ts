@@ -3,6 +3,7 @@
 
 import { commands } from "@/lib/utils/tauri";
 import { fetchAiGateway } from "@/lib/ai-gateway-url";
+import { isPersonalBuild } from "@/lib/personal-build";
 import { workflowModelPreference } from "./model-choice";
 import { runWorkflowAgent } from "./agent-runner";
 import { assistantProviderConfig } from "./assistant";
@@ -10,6 +11,8 @@ import { parseVoiceAnswers, type QuestionnaireVoice } from "@screenpipe/workflow
 
 export const desktopQuestionnaireVoice: QuestionnaireVoice = {
   async connect(input, signal) {
+    // Personal build: microphone audio never leaves the device (PERSONAL.md).
+    if (isPersonalBuild()) throw new Error("Live voice uses cloud AI, which this personal build does not use. Answer by hand.");
     // Private mode must never silently send microphone audio to OpenAI.
     if (await workflowModelPreference.load() !== "intelligent") throw new Error("Live voice uses cloud AI. Switch to Intelligent to use it, or answer by hand.");
     const token = await commands.getCloudToken();

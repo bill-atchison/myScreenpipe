@@ -38,3 +38,14 @@ it('does not send custom-preset voice input to the hosted provider', async () =>
  await expect(desktopQuestionnaireVoice.connect({ sdp: 'v=0', title: 'Fixture', questions: [] }, new AbortController().signal)).rejects.toThrow('Switch to Intelligent');
  expect(stubs.fetch).not.toHaveBeenCalled();
 });
+
+it('never sends voice in a personal build', async () => {
+ vi.stubEnv('NEXT_PUBLIC_SCREENPIPE_PERSONAL_BUILD', '1');
+ try {
+  await expect(desktopQuestionnaireVoice.connect({ sdp: 'v=0', title: 'Fixture', questions: [] }, new AbortController().signal)).rejects.toThrow('personal build');
+  expect(stubs.fetch).not.toHaveBeenCalled();
+  expect(stubs.token).not.toHaveBeenCalled();
+ } finally {
+  vi.unstubAllEnvs();
+ }
+});

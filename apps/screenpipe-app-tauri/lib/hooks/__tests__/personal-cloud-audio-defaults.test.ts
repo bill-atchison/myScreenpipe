@@ -58,6 +58,23 @@ describe("personal build: saved cloud audio choices", () => {
     expect(applyPersonalLocalAudio(settings)).toBe(false);
   });
 
+  it("rewrites an OpenAI-compatible engine only when its endpoint is off loopback", () => {
+    vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_PERSONAL_BUILD", "1");
+    const withEndpoint = (endpoint: string | undefined) => {
+      const settings = createDefaultSettingsObject();
+      settings.audioTranscriptionEngine = "openai-compatible";
+      settings.openaiCompatibleEndpoint = endpoint;
+      applyPersonalLocalAudio(settings);
+      return settings.audioTranscriptionEngine;
+    };
+    for (const remote of ["https://api.openai.com/v1", "http://192.168.1.5:8080", "", "nope"]) {
+      expect(withEndpoint(remote), remote).toBe("whisper-large-v3-turbo-quantized");
+    }
+    for (const local of [undefined, "http://127.0.0.1:8080", "http://localhost:9000", "http://[::1]:8080"]) {
+      expect(withEndpoint(local), String(local)).toBe("openai-compatible");
+    }
+  });
+
   it("keeps local choices", () => {
     vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_PERSONAL_BUILD", "1");
     const settings = createDefaultSettingsObject();

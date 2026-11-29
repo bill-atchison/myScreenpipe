@@ -696,10 +696,25 @@ const isLoggedInProUser = (user: User | null | undefined) =>
 // Personal build: audio is transcribed locally only (PERSONAL.md), so a saved
 // cloud choice is rewritten to what the engine actually runs. Returns whether
 // anything changed; after one rewrite there is nothing left to change.
+// Same rule as crates/screenpipe-audio/src/local_stt.rs: no endpoint means the
+// engine's default (127.0.0.1); anything else must parse with a loopback host.
+const isLoopbackEndpoint = (endpoint: string | null | undefined): boolean => {
+	if (endpoint === undefined || endpoint === null) return true;
+	try {
+		const host = new URL(endpoint.trim()).hostname;
+		return host === "localhost" || host === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(host);
+	} catch {
+		return false;
+	}
+};
+
 export const applyPersonalLocalAudio = (settings: Settings): boolean => {
 	if (!isPersonalBuild()) return false;
 	let changed = false;
-	if (["screenpipe-cloud", "deepgram"].includes(settings.audioTranscriptionEngine)) {
+	const remoteOpenAiCompatible =
+		settings.audioTranscriptionEngine === "openai-compatible" &&
+		!isLoopbackEndpoint(settings.openaiCompatibleEndpoint);
+	if (remoteOpenAiCompatible || ["screenpipe-cloud", "deepgram"].includes(settings.audioTranscriptionEngine)) {
 		settings.audioTranscriptionEngine = DEFAULT_AUDIO_ENGINE;
 		changed = true;
 	}
