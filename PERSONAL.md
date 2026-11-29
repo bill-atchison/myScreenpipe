@@ -106,13 +106,15 @@ audio is still saved and is transcribed once the model is there.
 
 In a personal build the app also stops switching paid accounts to Screenpipe
 Cloud transcription (`applyProCloudAudioDefaults`), and Settings > Recording
-hides the cloud engine and live provider choices.
+hides the cloud engine and live provider choices. When it loads settings it
+rewrites a saved cloud engine to `whisper-large-v3-turbo-quantized` and a saved
+cloud live provider to `selected-engine` (`applyPersonalLocalAudio`), so
+Settings shows what actually runs.
 
 Limits:
 
-- A saved cloud choice is not rewritten in the settings store. The engine just
-  runs local Whisper instead, and Settings may show the old choice until you
-  pick another.
+- An unflagged build does not rewrite a saved cloud choice. Its engine runs
+  local Whisper anyway, but Settings shows the old choice.
 - Whatever listens on a loopback port gets the audio. A port forward there sends
   it to the forwarded machine.
 - The Settings button that tests an OpenAI-compatible endpoint sends one second
@@ -512,7 +514,8 @@ Keep this list complete so upstream merges stay easy to review.
 | `crates/screenpipe-audio/src/audio_manager/builder.rs` | `build_options` applies the local-only engine and live provider before validating |
 | `crates/screenpipe-audio/src/meeting_streaming/controller.rs` | `effective_streaming_config` passes through `local_only_meeting_config`; two cloud-escalation tests replaced |
 | `crates/screenpipe-engine/src/routes/retranscribe.rs` | both handlers resolve the engine through `local_engine_for_request`; test |
-| `apps/screenpipe-app-tauri/lib/hooks/use-settings.tsx` | `applyProCloudAudioDefaults` exported, skipped in a personal build |
+| `apps/screenpipe-app-tauri/lib/hooks/use-settings.tsx` | `applyProCloudAudioDefaults` exported, skipped in a personal build; `applyPersonalLocalAudio` rewrites saved cloud audio choices on load |
+| `crates/screenpipe-engine/src/pipes_api.rs` | run/stop tests use a Codex ACP preset so the pipe guard allows them |
 | `apps/screenpipe-app-tauri/components/settings/recording-settings.tsx` | personal build hides cloud engine and live provider choices, with notes |
 | `Cargo.lock`, `apps/screenpipe-app-tauri/src-tauri/Cargo.lock` | new dependencies of `screenpipe-embed` |
 | `docs/COVERAGE.md`, `docs/coverage/CORE.md`, `docs/coverage/core-engine-map.json` | coverage entries for the embedding files |

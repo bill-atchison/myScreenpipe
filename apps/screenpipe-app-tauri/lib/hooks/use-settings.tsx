@@ -693,9 +693,28 @@ const DEFAULT_AUDIO_ENGINE = "whisper-large-v3-turbo-quantized";
 const isLoggedInProUser = (user: User | null | undefined) =>
 	hasAppEntitlement(user as any) && Boolean(user?.token);
 
+// Personal build: audio is transcribed locally only (PERSONAL.md), so a saved
+// cloud choice is rewritten to what the engine actually runs. Returns whether
+// anything changed; after one rewrite there is nothing left to change.
+export const applyPersonalLocalAudio = (settings: Settings): boolean => {
+	if (!isPersonalBuild()) return false;
+	let changed = false;
+	if (["screenpipe-cloud", "deepgram"].includes(settings.audioTranscriptionEngine)) {
+		settings.audioTranscriptionEngine = DEFAULT_AUDIO_ENGINE;
+		changed = true;
+	}
+	if (["screenpipe-cloud", "deepgram-live"].includes(settings.meetingLiveTranscriptionProvider ?? "")) {
+		settings.meetingLiveTranscriptionProvider = "selected-engine";
+		changed = true;
+	}
+	return changed;
+};
+
 export const applyProCloudAudioDefaults = (settings: Settings): Settings => {
-	// Personal build: audio is transcribed locally only (PERSONAL.md).
-	if (isPersonalBuild()) return settings;
+	if (isPersonalBuild()) {
+		applyPersonalLocalAudio(settings);
+		return settings;
+	}
 	if (!isLoggedInProUser(settings.user)) return settings;
 	if ((settings as any)._proCloudAudioDefaultsAppliedV2) return settings;
 
@@ -1371,6 +1390,7 @@ function createSettingsStore() {
 			applyProCloudAudioDefaults(settings);
 			needsUpdate = true;
 		}
+		if (applyPersonalLocalAudio(settings)) needsUpdate = true;
 
 		// Post-migration: if user becomes pro and the Chat preset is still on the
 		// non-pro fallback (Sonnet), upgrade it to Opus 5.
