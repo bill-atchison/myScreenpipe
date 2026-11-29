@@ -65,6 +65,8 @@ pub(crate) fn request_auth_token(req: &Request<Body>) -> Option<String> {
 }
 
 fn cookie_token(req: &Request<Body>) -> Option<String> {
+    // Every Cookie header, not just the first: HTTP/2 may split cookies
+    // into separate headers (RFC 9113 §8.2.3).
     req.headers()
         .get_all(axum::http::header::COOKIE)
         .iter()
@@ -628,6 +630,16 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(request_auth_token(&owner).as_deref(), Some("owner-key"));
+    }
+
+    #[test]
+    fn pipe_token_in_a_second_cookie_header_is_found() {
+        let req = bare("/search")
+            .header("cookie", "theme=dark")
+            .header("cookie", "screenpipe_auth=sp_pipe_test")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(request_auth_token(&req).as_deref(), Some("sp_pipe_test"));
     }
 
     #[tokio::test(start_paused = true)]
