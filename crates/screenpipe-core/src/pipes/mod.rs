@@ -1694,7 +1694,14 @@ struct ResolvedPresetChoice {
 ///
 /// Primary source: secrets store (`oauth:chatgpt` key in encrypted SQLite DB).
 /// Fallback: legacy `chatgpt-oauth.json` file for pre-migration installs.
+#[cfg(test)]
+thread_local! {
+    static CHATGPT_TOKEN_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn read_chatgpt_oauth_token() -> Option<String> {
+    #[cfg(test)]
+    CHATGPT_TOKEN_READS.with(|reads| reads.set(reads.get() + 1));
     // Try secrets store first (current path)
     #[cfg(feature = "secrets")]
     {
@@ -2000,11 +2007,22 @@ fn read_store_bin(path: &Path) -> Option<serde_json::Value> {
 /// Falls back to the default preset if `preset_id` is `"default"`.
 /// Creates store.bin with a default preset if it doesn't exist (CLI mode).
 fn resolve_preset(pipes_dir: &Path, preset_id: &str) -> Option<ResolvedPreset> {
-    resolve_preset_inner(pipes_dir, preset_id, false)
+    resolve_preset_inner(pipes_dir, preset_id, false).map(with_chatgpt_token)
 }
 
 pub(crate) fn resolve_exact_preset(pipes_dir: &Path, preset_id: &str) -> Option<ResolvedPreset> {
-    resolve_preset_inner(pipes_dir, preset_id, true)
+    resolve_preset_inner(pipes_dir, preset_id, true).map(with_chatgpt_token)
+}
+
+/// ChatGPT OAuth: read the token from the secrets store (primary) or legacy
+/// file (fallback), refreshing it if expired. Kept out of
+/// `resolve_preset_inner` so a fallback chain reads (and may refresh over the
+/// network) only the token of the slot it actually runs.
+fn with_chatgpt_token(mut preset: ResolvedPreset) -> ResolvedPreset {
+    if preset.provider.as_deref() == Some("openai-chatgpt") && preset.api_key.is_none() {
+        preset.api_key = read_chatgpt_oauth_token();
+    }
+    preset
 }
 
 fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Option<ResolvedPreset> {
@@ -2149,17 +2167,11 @@ fn resolve_preset_inner(pipes_dir: &Path, preset_id: &str, exact: bool) -> Optio
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
 
-    let mut api_key = preset
+    let api_key = preset
         .get("apiKey")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
-
-    // ChatGPT OAuth: read token from secrets store (primary) or legacy file (fallback),
-    // auto-refreshing if expired.
-    if provider.as_deref() == Some("openai-chatgpt") && api_key.is_none() {
-        api_key = read_chatgpt_oauth_token();
-    }
 
     let prompt = preset
         .get("prompt")
@@ -2393,7 +2405,9 @@ fn resolve_configured_preset(
     // otherwise land on it when the allowed preset is cooling down).
     let mut candidates: Vec<(usize, ResolvedPreset)> = Vec::new();
     for (index, preset_id) in preset_ids.iter().enumerate().take(max_attempts).skip(floor) {
-        let Some(preset) = resolve_preset(pipes_dir, preset_id) else {
+        // No token yet: the refusal check needs none, and only the picked
+        // slot's ChatGPT token is read (with_chatgpt_token below).
+        let Some(preset) = resolve_preset_inner(pipes_dir, preset_id, false) else {
             warn!(
                 "configured preset '{}' no longer exists; trying the next fallback slot",
                 preset_id
@@ -2428,7 +2442,7 @@ fn resolve_configured_preset(
     Some(ResolvedPresetChoice {
         id: preset_ids[index].clone(),
         index,
-        preset,
+        preset: with_chatgpt_token(preset),
     })
 }
 
@@ -4387,7 +4401,9 @@ impl PipeManager {
             )
         } else if let Some(preset_id) = config.preset.first() {
             // Walk the fallback chain like scheduled runs do, so a refused
-            // first preset (pipe_target_refusal) falls to the next slot.
+            // first preset (pipe_target_refusal) falls to the next slot. No
+            // prepare_preset_for_run: a manual run keeps the preset's saved
+            // approval mode, as it did before the chain walk.
             let resolved = if is_enterprise_managed(&config) {
                 resolve_preset(&self.pipes_dir, preset_id)
             } else {
@@ -4398,11 +4414,7 @@ impl PipeManager {
                     0,
                     &config.agent,
                 )
-                .map(|choice| {
-                    let mut preset = choice.preset;
-                    prepare_preset_for_run(&config, &mut preset);
-                    preset
-                })
+                .map(|choice| choice.preset)
             };
             match resolved {
                 Some(resolved) => (
@@ -15477,6 +15489,24 @@ x
         assert!(resolve_configured_preset(&pipes_dir, &registry, &refused, 0, "pi").is_none());
     }
 
+    #[test]
+    fn pipe_chain_reads_chatgpt_token_only_for_the_chosen_slot() {
+        let (temp, pipes_dir) = guard_store(guard_presets());
+        let registry = preset_fallback::PresetFallbackRegistry::new(temp.path());
+        let reads = || CHATGPT_TOKEN_READS.with(std::cell::Cell::get);
+
+        let before = reads();
+        let chain = vec!["ollama".to_string(), "chatgpt".to_string()];
+        let choice = resolve_configured_preset(&pipes_dir, &registry, &chain, 0, "pi").unwrap();
+        assert_eq!(choice.id, "ollama");
+        assert_eq!(reads(), before, "a chatgpt slot not picked reads no token");
+
+        let chain = vec!["chatgpt".to_string(), "ollama".to_string()];
+        let choice = resolve_configured_preset(&pipes_dir, &registry, &chain, 0, "pi").unwrap();
+        assert_eq!(choice.id, "chatgpt");
+        assert_eq!(reads(), before + 1, "the picked chatgpt slot reads it once");
+    }
+
     fn guard_manager(
         presets: serde_json::Value,
         pipe_md: &str,
@@ -15592,6 +15622,99 @@ x
         let attempts = executor.attempts.lock().unwrap().clone();
         assert_eq!(attempts.len(), 1);
         assert_eq!(attempts[0].1.as_deref(), Some("acp"));
+    }
+
+    /// Records the executor config each run receives.
+    struct ConfigCaptureExecutor(std::sync::Mutex<Vec<Option<serde_json::Value>>>);
+
+    #[async_trait::async_trait]
+    impl AgentExecutor for ConfigCaptureExecutor {
+        async fn run(
+            &self,
+            _prompt: &str,
+            _model: &str,
+            _working_dir: &Path,
+            _provider: Option<&str>,
+            _provider_url: Option<&str>,
+            _provider_api_key: Option<&str>,
+            _shared_pid: Option<SharedPid>,
+            _continue_session: bool,
+        ) -> Result<AgentOutput> {
+            unreachable!("pipe runs stream")
+        }
+
+        async fn run_streaming(
+            &self,
+            _prompt: &str,
+            _model: &str,
+            _working_dir: &Path,
+            _provider: Option<&str>,
+            _provider_url: Option<&str>,
+            _provider_api_key: Option<&str>,
+            _shared_pid: Option<SharedPid>,
+            _line_tx: tokio::sync::mpsc::UnboundedSender<String>,
+            _continue_session: bool,
+            _thinking_level: Option<&str>,
+            _pipe_system_prompt: Option<&str>,
+            _mcp_server_allowlist: Option<&[String]>,
+            _session_owner: Option<&str>,
+            executor_config: Option<&serde_json::Value>,
+        ) -> Result<AgentOutput> {
+            self.0.lock().unwrap().push(executor_config.cloned());
+            Ok(AgentOutput {
+                stdout: "ran".to_string(),
+                stderr: String::new(),
+                success: true,
+                pid: None,
+            })
+        }
+
+        fn kill(&self, _handle: &ExecutionHandle) -> Result<()> {
+            Ok(())
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        async fn ensure_installed(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn name(&self) -> &str {
+            "config-capture-test"
+        }
+    }
+
+    #[tokio::test]
+    async fn background_manual_wildcard_acp_run_keeps_saved_approval_mode() {
+        let (_temp, pipes_dir) = guard_store(serde_json::json!([
+            { "id": "screenpipe-cloud", "provider": "screenpipe-cloud", "model": "auto" },
+            { "id": "codex 2", "provider": "acp", "model": "codex-acp",
+              "acpAgent": { "id": "codex-acp", "approvalMode": "ask" } }
+        ]));
+        let dir = pipes_dir.join("guarded");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("pipe.md"),
+            "---\nschedule: manual\nagent: pi\nmodel: auto\npreset: \"*\"\n---\nSummarize.\n",
+        )
+        .unwrap();
+        let executor = Arc::new(ConfigCaptureExecutor(Default::default()));
+        let mut executors: HashMap<String, Arc<dyn AgentExecutor>> = HashMap::new();
+        executors.insert("acp".to_string(), executor.clone());
+        let manager = PipeManager::new(pipes_dir, executors, None, 0);
+        manager.load_pipes().await.unwrap();
+        manager.start_pipe_background("guarded").await.unwrap();
+        for _ in 0..100 {
+            if !executor.0.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let configs = executor.0.lock().unwrap().clone();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].as_ref().unwrap()["approvalMode"], "ask");
     }
 
     #[tokio::test]
