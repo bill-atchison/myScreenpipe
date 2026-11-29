@@ -3140,7 +3140,6 @@ mod tests {
         let _ledger = crate::transcription::RAW_TRANSCRIPT_LEDGER_TEST_LOCK
             .lock()
             .await;
-        use crate::transcription::deepgram::DeepgramTranscriptionConfig;
         use screenpipe_core::raw_capture_ledger;
         use vad_rs::VadStatus;
         use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
@@ -3175,9 +3174,9 @@ mod tests {
         let text = "live ledger-only transcription for me@example.com";
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "results": {"channels": [{"alternatives": [{"transcript": text}]}]}
-            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "text": text })),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -3188,11 +3187,12 @@ mod tests {
                 is_disabled: true, // Exercise central handlers without opening physical devices.
                 audio_capture_mode: AudioCaptureMode::MeetingsOnly,
                 transcription_mode: TranscriptionMode::Batch,
-                transcription_engine: Arc::new(AudioTranscriptionEngine::Deepgram),
-                deepgram_config: Some(DeepgramTranscriptionConfig {
-                    endpoint: format!("{}/v1/listen", server.uri()),
-                    auth_token: "test".into(),
-                    auth_header_prefix: "Bearer",
+                // Fork rule (local_stt): a cloud engine would run on local
+                // Whisper, so the mock is a loopback OpenAI-compatible server.
+                transcription_engine: Arc::new(AudioTranscriptionEngine::OpenAICompatible),
+                openai_compatible_config: Some(crate::OpenAICompatibleConfig {
+                    endpoint: server.uri(),
+                    ..Default::default()
                 }),
                 output_path: Some(media.path().into()),
                 meeting_detector: Some(detector.clone()),

@@ -248,6 +248,13 @@ impl TranscriptionEngine {
         languages: Vec<Language>,
         vocabulary: Vec<VocabularyEntry>,
     ) -> Result<Self> {
+        // Fork rule: every engine is built here, so no remote engine is ever built.
+        let config = crate::local_stt::local_only_engine(
+            config,
+            openai_compatible_config
+                .as_ref()
+                .map(|c| c.endpoint.as_str()),
+        );
         let requested = config.clone();
         let model_generation =
             screenpipe_core::health_diagnostics::begin_transcription_model(&config.to_string());

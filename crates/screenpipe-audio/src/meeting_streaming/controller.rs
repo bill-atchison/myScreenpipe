@@ -988,6 +988,16 @@ async fn effective_streaming_config(
     config: &MeetingStreamingConfig,
     transcription_engine: &Arc<RwLock<Option<TranscriptionEngine>>>,
 ) -> MeetingStreamingConfig {
+    // Fork rule: every live session's provider passes through here.
+    crate::local_stt::local_only_meeting_config(
+        requested_streaming_config(config, transcription_engine).await,
+    )
+}
+
+async fn requested_streaming_config(
+    config: &MeetingStreamingConfig,
+    transcription_engine: &Arc<RwLock<Option<TranscriptionEngine>>>,
+) -> MeetingStreamingConfig {
     if config.provider != MeetingStreamingProvider::SelectedEngine {
         return config.clone();
     }
@@ -1351,11 +1361,21 @@ mod tests {
     #[tokio::test]
     async fn live_ready_session_keeps_background_recording_until_transcript_arrives() {
         let audio_tap = test_audio_tap();
-        let transcription_engine = Arc::new(RwLock::new(None));
+        // Fork rule (local_stt): live notes run on the selected local engine.
+        let engine = TranscriptionEngine::new(
+            Arc::new(AudioTranscriptionEngine::OpenAICompatible),
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+        .expect("loopback OpenAI-compatible engine");
+        let transcription_engine = Arc::new(RwLock::new(Some(engine)));
         let mut active = None;
         let config = MeetingStreamingConfig::from_settings(
             true,
-            "screenpipe-cloud",
+            "selected-engine",
             Some("cloud-token".to_string()),
             None,
             None,
@@ -1590,69 +1610,58 @@ mod tests {
         assert!(!audio_tap.background_suppressed());
     }
 
+    // Fork rule (local_stt): a Deepgram background engine can no longer be
+    // built through TranscriptionEngine::new, but even one put in the slot
+    // directly must not escalate selected-engine to a cloud live provider.
     #[tokio::test]
-    async fn selected_direct_deepgram_ignores_unrelated_cloud_identity() {
-        let engine = TranscriptionEngine::new(
-            Arc::new(AudioTranscriptionEngine::Deepgram),
-            Some(DeepgramTranscriptionConfig::direct(
-                "personal-key".to_string(),
-            )),
-            None,
-            Vec::new(),
-            Vec::new(),
-        )
-        .await
-        .expect("deepgram engine");
-        let engine_ref = Arc::new(RwLock::new(Some(engine)));
-        let config = MeetingStreamingConfig::from_settings(
-            true,
-            "selected-engine",
-            Some("cloud-token".to_string()),
-            None,
-            None,
-            None,
-        );
+    async fn selected_cloud_background_engine_stays_on_selected_engine() {
+        for background in [
+            DeepgramTranscriptionConfig::direct("personal-key".to_string()),
+            DeepgramTranscriptionConfig::screenpipe_cloud("cloud-token".to_string()),
+        ] {
+            let engine = TranscriptionEngine::Deepgram {
+                config: background,
+                languages: Vec::new(),
+                vocabulary: Vec::new(),
+            };
+            let engine_ref = Arc::new(RwLock::new(Some(engine)));
+            let config = MeetingStreamingConfig::from_settings(
+                true,
+                "selected-engine",
+                Some("cloud-token".to_string()),
+                None,
+                None,
+                None,
+            );
 
-        let effective = effective_streaming_config(&config, &engine_ref).await;
+            let effective = effective_streaming_config(&config, &engine_ref).await;
 
-        assert_eq!(effective.provider, MeetingStreamingProvider::DeepgramLive);
-        assert_eq!(effective.api_key.as_deref(), Some("personal-key"));
-        assert!(effective.live_transcription_ready());
-        assert_eq!(effective.model.as_deref(), Some("nova-3"));
-        assert!(effective.endpoint.starts_with("wss://"));
+            assert_eq!(effective.provider, MeetingStreamingProvider::SelectedEngine);
+            assert!(effective.api_key.is_none());
+            assert!(effective.endpoint.is_empty());
+        }
     }
 
     #[tokio::test]
-    async fn selected_screenpipe_cloud_uses_cloud_live() {
-        let engine = TranscriptionEngine::new(
-            Arc::new(AudioTranscriptionEngine::Deepgram),
-            Some(DeepgramTranscriptionConfig::screenpipe_cloud(
-                "cloud-token".to_string(),
-            )),
-            None,
-            Vec::new(),
-            Vec::new(),
-        )
-        .await
-        .expect("deepgram engine");
-        let engine_ref = Arc::new(RwLock::new(Some(engine)));
-        let config = MeetingStreamingConfig::from_settings(
-            true,
-            "selected-engine",
-            Some("cloud-token".to_string()),
-            None,
-            None,
-            None,
-        );
+    async fn cloud_live_provider_setting_falls_back_to_selected_engine() {
+        let engine_ref = Arc::new(RwLock::new(Some(TranscriptionEngine::Disabled)));
+        for provider in ["screenpipe-cloud", "deepgram-live"] {
+            let config = MeetingStreamingConfig::from_settings(
+                true,
+                provider,
+                Some("cloud-token".to_string()),
+                Some("dg-key".to_string()),
+                None,
+                None,
+            );
 
-        let effective = effective_streaming_config(&config, &engine_ref).await;
+            let effective = effective_streaming_config(&config, &engine_ref).await;
 
-        assert_eq!(
-            effective.provider,
-            MeetingStreamingProvider::ScreenpipeCloud
-        );
-        assert_eq!(effective.auth_token.as_deref(), Some("cloud-token"));
-        assert!(effective.live_transcription_ready());
+            assert_eq!(effective.provider, MeetingStreamingProvider::SelectedEngine);
+            assert!(effective.auth_token.is_none() && effective.api_key.is_none());
+            // Disabled selected engine: live notes off, background recording on.
+            assert!(readiness_error(&effective, &engine_ref).await.is_some());
+        }
     }
 
     #[tokio::test]

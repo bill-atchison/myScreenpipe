@@ -359,6 +359,17 @@ impl AudioManagerBuilder {
     }
 
     pub async fn build_options(&mut self) -> Result<AudioManagerOptions> {
+        // Fork rule (local_stt): rewrite before validation so a refused cloud
+        // engine without credentials still records, on local Whisper.
+        self.options.transcription_engine = crate::local_stt::local_only_engine(
+            self.options.transcription_engine.clone(),
+            self.options
+                .openai_compatible_config
+                .as_ref()
+                .map(|c| c.endpoint.as_str()),
+        );
+        self.options.meeting_streaming =
+            crate::local_stt::local_only_meeting_config(self.options.meeting_streaming.clone());
         self.validate_options()?;
         let options = &mut self.options;
 

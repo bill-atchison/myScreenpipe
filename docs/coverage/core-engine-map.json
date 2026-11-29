@@ -886,6 +886,7 @@
       "files": [
         "src/core/engine.rs",
         "src/core/run_record_and_transcribe.rs",
+        "src/local_stt.rs",
         "src/transcription/deepgram/batch.rs",
         "src/transcription/deepgram/mod.rs",
         "src/transcription/engine.rs",

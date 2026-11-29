@@ -319,15 +319,7 @@ pub async fn retranscribe_handler(
     let vocabulary = request.vocabulary.unwrap_or_default();
 
     // Resolve engine
-    let engine = if let Some(ref engine_str) = request.engine {
-        use screenpipe_audio::core::engine::AudioTranscriptionEngine;
-        match engine_str.parse::<AudioTranscriptionEngine>() {
-            Ok(e) => Arc::new(e),
-            Err(_) => audio_manager.transcription_engine().await,
-        }
-    } else {
-        audio_manager.transcription_engine().await
-    };
+    let engine = resolve_engine(state.clone(), request.engine.as_deref()).await;
 
     let deepgram_config = audio_manager.deepgram_config().await;
     let openai_compatible_config = audio_manager.openai_compatible_config().await;
@@ -772,12 +764,29 @@ async fn resolve_engine(
     state: Arc<AppState>,
     requested: Option<&str>,
 ) -> Arc<AudioTranscriptionEngine> {
-    if let Some(engine_str) = requested {
-        if let Ok(engine) = engine_str.parse::<AudioTranscriptionEngine>() {
-            return Arc::new(engine);
-        }
-    }
-    state.audio_manager.transcription_engine().await
+    let configured = state.audio_manager.transcription_engine().await;
+    let openai = state.audio_manager.openai_compatible_config().await;
+    local_engine_for_request(
+        requested,
+        configured,
+        openai.as_ref().map(|c| c.endpoint.as_str()),
+    )
+}
+
+/// The engine a retranscribe request runs on: the override if it parses, else
+/// the configured engine. Fork rule (local_stt): a cloud override or setting
+/// becomes local Whisper, so the stored engine name and batch size match the
+/// engine that actually runs.
+fn local_engine_for_request(
+    requested: Option<&str>,
+    configured: Arc<AudioTranscriptionEngine>,
+    openai_endpoint: Option<&str>,
+) -> Arc<AudioTranscriptionEngine> {
+    let engine = requested
+        .and_then(|s| s.parse::<AudioTranscriptionEngine>().ok())
+        .map(Arc::new)
+        .unwrap_or(configured);
+    screenpipe_audio::local_stt::local_only_engine(engine, openai_endpoint)
 }
 
 fn effective_vocabulary(
@@ -986,6 +995,47 @@ mod tests {
         let batches = group_meeting_chunks(&chunks, 60);
         assert_eq!(batches.len(), 3);
         assert_eq!(batches[0].len(), 2);
+    }
+
+    #[test]
+    fn cloud_engine_override_or_setting_runs_on_local_whisper() {
+        let local = AudioTranscriptionEngine::WhisperLargeV3TurboQuantized;
+        let whisper = || Arc::new(local.clone());
+        let cloud = || Arc::new(AudioTranscriptionEngine::Deepgram);
+        // Overrides on /audio/retranscribe and /meetings/:id/retranscribe.
+        for override_name in ["screenpipe-cloud", "deepgram"] {
+            assert_eq!(
+                *local_engine_for_request(Some(override_name), whisper(), None),
+                local
+            );
+        }
+        assert_eq!(
+            *local_engine_for_request(
+                Some("openai-compatible"),
+                whisper(),
+                Some("https://api.openai.com/v1")
+            ),
+            local
+        );
+        // Configured cloud engine, with no or an unknown override.
+        assert_eq!(*local_engine_for_request(None, cloud(), None), local);
+        assert_eq!(
+            *local_engine_for_request(Some("bogus"), cloud(), None),
+            local
+        );
+        // Local choices are kept.
+        assert_eq!(
+            *local_engine_for_request(Some("parakeet"), cloud(), None),
+            AudioTranscriptionEngine::Parakeet
+        );
+        assert_eq!(
+            *local_engine_for_request(
+                Some("openai-compatible"),
+                whisper(),
+                Some("http://127.0.0.1:8080")
+            ),
+            AudioTranscriptionEngine::OpenAICompatible
+        );
     }
 
     #[test]
