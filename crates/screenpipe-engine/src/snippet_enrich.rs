@@ -347,7 +347,9 @@ pub struct Backoff {
     failures: u32,
     until: Option<Instant>,
     tries: HashMap<i64, u32>,
-    /// The model has answered a snippet since startup.
+    /// The model has answered a snippet since startup. Never reset within a
+    /// process: if the model behind the name changes mid-process, its
+    /// Content failures and timeouts count as tries straight away.
     ever_ok: bool,
 }
 
@@ -466,9 +468,11 @@ where
             }
             Err(AskError::Timeout(cause)) => {
                 // Back off, but a snippet that always times out must not
-                // stall the queue: it counts a try too.
+                // stall the queue: it counts a try too, once the model has
+                // answered at all (a model too slow for every request, say a
+                // cold load past the timeout, must not drain the backlog).
                 unavailable(&mut stats, backoff, cause);
-                if backoff.try_failed(snippet.id) {
+                if backoff.ever_ok && backoff.try_failed(snippet.id) {
                     give_up.push((snippet.id, snippet.language.clone()));
                 }
                 break;
@@ -886,12 +890,16 @@ mod tests {
         assert!(all(&db).await.iter().all(|s| s.enriched_at.is_none()));
     }
 
-    /// A snippet that always times out backs off each time, and still gets
-    /// the fallback after `MAX_TRIES` so it cannot stall the queue.
+    /// Once the model has answered, a snippet that always times out backs off
+    /// each time and still gets the fallback after `MAX_TRIES`, so it cannot
+    /// stall the queue.
     #[tokio::test]
     async fn a_snippet_that_always_times_out_falls_back_after_three_tries() {
         let db = db_with(&["let slow = 1;"]).await;
-        let mut backoff = Backoff::default();
+        let mut backoff = Backoff {
+            ever_ok: true,
+            ..Default::default()
+        };
         for n in 1..=MAX_TRIES {
             backoff.until = None;
             let stats = pass(&db, &governor(), &mut backoff, local, |_| async {
@@ -910,6 +918,27 @@ mod tests {
                 assert_eq!((stats.enriched, stats.fallback), (1, 1));
             }
         }
+    }
+
+    /// Before the model has ever answered (a cold load slower than the
+    /// timeout on every retry), timeouts back off but never write the
+    /// fallback.
+    #[tokio::test]
+    async fn timeouts_before_any_answer_never_write_the_fallback() {
+        let db = db_with(&["let a = 1;", "let b = 2;"]).await;
+        let mut backoff = Backoff::default();
+        for n in 1..=MAX_TRIES + 2 {
+            backoff.until = None;
+            let stats = pass(&db, &governor(), &mut backoff, local, |_| async {
+                Err(AskError::Timeout("Ollama timed out".to_string()))
+            })
+            .await
+            .unwrap();
+            assert_eq!(backoff.failures, n, "backs off");
+            assert_eq!((stats.enriched, stats.fallback), (0, 0));
+            assert!(backoff.tries.is_empty(), "no tries counted");
+        }
+        assert!(all(&db).await.iter().all(|s| s.enriched_at.is_none()));
     }
 
     #[test]
