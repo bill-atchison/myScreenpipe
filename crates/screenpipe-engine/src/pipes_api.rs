@@ -1073,14 +1073,14 @@ mod tests {
         pipes_dir
     }
 
-    // `agent: acp` as well as the preset: stop looks the executor up by the
-    // pipe's own `agent`, not by the preset's executor.
+    // No `agent:`: the run gets ACP from the preset, and stop must kill
+    // through that executor.
     fn write_test_pipe(dir: &TempDir, name: &str) {
         let pipe_dir = test_pipes_dir(dir).join(name);
         std::fs::create_dir_all(&pipe_dir).unwrap();
         std::fs::write(
             pipe_dir.join("pipe.md"),
-            "---\nschedule: manual\nenabled: true\nagent: acp\npreset: codex\n---\n\nstop test pipe\n",
+            "---\nschedule: manual\nenabled: true\npreset: codex\n---\n\nstop test pipe\n",
         )
         .unwrap();
     }

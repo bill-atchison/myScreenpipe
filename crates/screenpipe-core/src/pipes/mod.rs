@@ -4498,6 +4498,7 @@ impl PipeManager {
                 return Err(anyhow!("agent '{}' not available", run_agent));
             }
         };
+        run_handle.set_agent(&run_agent);
 
         let history_enabled = config.history;
 
@@ -5229,6 +5230,7 @@ impl PipeManager {
                     return Err(anyhow!("agent '{}' not available", run_agent));
                 }
             };
+            run_handle.set_agent(&run_agent);
 
             let history_enabled = config.history;
 
@@ -6254,13 +6256,10 @@ impl PipeManager {
             let mut running = self.running.lock().await;
             if let Some(handle) = running.remove(name) {
                 let _ = handle.request_stop();
-                if let Some(executor) = self
-                    .pipes
-                    .lock()
-                    .await
-                    .get(name)
-                    .and_then(|(c, _, _)| self.executors.get(&c.agent))
-                {
+                if let Some(executor) = self.pipes.lock().await.get(name).and_then(|(c, _, _)| {
+                    self.executors
+                        .get(handle.agent().unwrap_or(c.agent.as_str()))
+                }) {
                     let _ = executor.kill(&handle);
                 }
             }
@@ -6354,7 +6353,8 @@ impl PipeManager {
             }
             let pipes = self.pipes.lock().await;
             if let Some((config, _, _)) = pipes.get(name) {
-                if let Some(executor) = self.executors.get(&config.agent) {
+                let agent = handle.agent().unwrap_or(config.agent.as_str());
+                if let Some(executor) = self.executors.get(agent) {
                     executor.kill(&handle)?;
                 } else {
                     let _ = crate::agents::pi::kill_process_group(pid);
@@ -7168,6 +7168,7 @@ impl PipeManager {
                     // earlier queue/PID guards.
                     let shared_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
                     let handle = ExecutionHandle::new(shared_pid.clone());
+                    handle.set_agent(&run_agent);
                     let lifecycle_guard = lifecycle.lock().await;
                     let still_enabled = pipes
                         .lock()
@@ -15715,6 +15716,95 @@ x
         let configs = executor.0.lock().unwrap().clone();
         assert_eq!(configs.len(), 1);
         assert_eq!(configs[0].as_ref().unwrap()["approvalMode"], "ask");
+    }
+
+    /// Publishes a live PID, then holds the run open until killed.
+    #[derive(Default)]
+    struct KillCountExecutor {
+        pid_published: std::sync::atomic::AtomicBool,
+        kill_calls: std::sync::atomic::AtomicUsize,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentExecutor for KillCountExecutor {
+        async fn run(
+            &self,
+            _prompt: &str,
+            _model: &str,
+            _working_dir: &Path,
+            _provider: Option<&str>,
+            _provider_url: Option<&str>,
+            _provider_api_key: Option<&str>,
+            shared_pid: Option<SharedPid>,
+            _continue_session: bool,
+        ) -> Result<AgentOutput> {
+            let release = self.release.notified();
+            crate::agents::install_spawned_pid(shared_pid.as_ref().unwrap(), std::process::id());
+            self.pid_published.store(true, Ordering::SeqCst);
+            release.await;
+            Ok(AgentOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+                success: false,
+                pid: None,
+            })
+        }
+
+        fn kill(&self, _handle: &ExecutionHandle) -> Result<()> {
+            self.kill_calls.fetch_add(1, Ordering::SeqCst);
+            self.release.notify_waiters();
+            Ok(())
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        async fn ensure_installed(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn name(&self) -> &str {
+            "kill-count-test"
+        }
+    }
+
+    // Regression: ACP came from the preset, pipe.md says `agent: pi`. Stop
+    // must kill through the executor the run used, not the frontmatter agent.
+    #[tokio::test]
+    async fn stop_pipe_kills_with_preset_resolved_executor() {
+        let (_temp, pipes_dir) = guard_store(serde_json::json!([
+            { "id": "codex", "provider": "acp", "model": "codex-acp",
+              "acpAgent": { "id": "codex-acp" } }
+        ]));
+        let dir = pipes_dir.join("guarded");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("pipe.md"),
+            "---\nschedule: manual\nagent: pi\npreset: codex\n---\nSummarize.\n",
+        )
+        .unwrap();
+        let acp = Arc::new(KillCountExecutor::default());
+        let pi = Arc::new(KillCountExecutor::default());
+        let mut executors: HashMap<String, Arc<dyn AgentExecutor>> = HashMap::new();
+        executors.insert("acp".to_string(), acp.clone());
+        executors.insert("pi".to_string(), pi.clone());
+        let manager = PipeManager::new(pipes_dir, executors, None, 0);
+        manager.load_pipes().await.unwrap();
+        manager.start_pipe_background("guarded").await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !acp.pid_published.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("acp executor never ran");
+
+        let status = manager.stop_pipe("guarded").await.unwrap();
+        assert_eq!(status, PipeStopStatus::Stopping);
+        assert_eq!(acp.kill_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pi.kill_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

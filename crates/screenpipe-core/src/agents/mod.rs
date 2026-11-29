@@ -53,6 +53,9 @@ pub struct ExecutionHandle {
     pub stop_requested: Arc<AtomicBool>,
     stop_notify: Arc<tokio::sync::Notify>,
     finished: Arc<AtomicBool>,
+    /// Executor the run resolved (pipe agent or preset executor), so stop
+    /// kills through the same executor instead of re-deriving it from pipe.md.
+    agent: Arc<std::sync::OnceLock<String>>,
 }
 
 impl ExecutionHandle {
@@ -63,7 +66,16 @@ impl ExecutionHandle {
             stop_requested: Arc::new(AtomicBool::new(false)),
             stop_notify: Arc::new(tokio::sync::Notify::new()),
             finished: Arc::new(AtomicBool::new(false)),
+            agent: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    pub fn set_agent(&self, agent: &str) {
+        let _ = self.agent.set(agent.to_string());
+    }
+
+    pub fn agent(&self) -> Option<&str> {
+        self.agent.get().map(String::as_str)
     }
 
     pub fn current_pid(&self) -> u32 {
