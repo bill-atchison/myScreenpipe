@@ -42,25 +42,29 @@ pub(crate) fn create_embedding_session<P: AsRef<Path>>(path: P) -> Result<ort::s
 /// CoreML compiles each of this model's ~165 partitions into its own
 /// `.mlmodelc` under `$TMPDIR` and fails the whole session if any one of them
 /// hits a transient file error (missing `model.espresso.net`, EPERM opening a
-/// just-written file). The model file itself is fine, so retry once, then use
-/// the CPU compatibility path rather than running without diarization. A
-/// watchdog timeout is returned as-is: retrying a hung runtime would only
-/// stretch the boot stall.
+/// just-written file). The model file itself is fine, so use the CPU
+/// compatibility path rather than running without diarization. No CoreML
+/// retry: audio recording waits on this build (AudioManager::new), so the
+/// failure path costs one failed CoreML build plus one fast CPU build. A
+/// watchdog timeout is returned as-is: a hung runtime would stall boot again.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn with_coreml_fallback<T>(mut build: impl FnMut(SessionKind) -> Result<T>) -> Result<T> {
-    let mut last = None;
-    for _ in 0..2 {
-        match build(SessionKind::EmbeddingCoreMl) {
-            Ok(session) => return Ok(session),
-            Err(e) if e.to_string().contains("timed out after") => return Err(e),
-            Err(e) => last = Some(e),
+    match build(SessionKind::EmbeddingCoreMl) {
+        Ok(session) => Ok(session),
+        Err(e)
+            if e.downcast_ref::<crate::utils::ort_watchdog::OrtInitTimedOut>()
+                .is_some() =>
+        {
+            Err(e)
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "speaker embedding CoreML session failed; using CPU execution provider"
+            );
+            build(SessionKind::EmbeddingCpu)
         }
     }
-    tracing::warn!(
-        error = %last.map(|e| e.to_string()).unwrap_or_default(),
-        "speaker embedding CoreML session failed twice; using CPU execution provider"
-    );
-    build(SessionKind::EmbeddingCpu)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,23 +256,7 @@ mod tests {
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
-    fn transient_coreml_failure_is_retried_once() {
-        let mut calls = vec![];
-        let r = with_coreml_fallback(|kind| {
-            calls.push(kind);
-            if calls.len() == 1 {
-                Err(anyhow!("ort: Failed to create MLModel, error code: -2"))
-            } else {
-                Ok(kind)
-            }
-        });
-        assert_eq!(r.unwrap(), SessionKind::EmbeddingCoreMl);
-        assert_eq!(calls, [SessionKind::EmbeddingCoreMl; 2]);
-    }
-
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    #[test]
-    fn persistent_coreml_failure_falls_back_to_cpu_and_health_reports_ok() {
+    fn coreml_failure_falls_back_to_cpu_and_health_reports_ok() {
         let mut calls = vec![];
         let r = with_coreml_fallback(|kind| {
             calls.push(kind);
@@ -285,11 +273,7 @@ mod tests {
         assert_eq!(r.unwrap(), SessionKind::EmbeddingCpu);
         assert_eq!(
             calls,
-            [
-                SessionKind::EmbeddingCoreMl,
-                SessionKind::EmbeddingCoreMl,
-                SessionKind::EmbeddingCpu
-            ]
+            [SessionKind::EmbeddingCoreMl, SessionKind::EmbeddingCpu]
         );
         let runtime = screenpipe_core::health_diagnostics::snapshot(false).runtime;
         assert_eq!(
@@ -300,13 +284,25 @@ mod tests {
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
-    fn coreml_watchdog_timeout_is_not_retried() {
+    fn coreml_watchdog_timeout_skips_cpu_fallback() {
         let mut calls = 0;
-        let r: Result<SessionKind> = with_coreml_fallback(|_| {
+        let r: Result<()> = with_coreml_fallback(|_| {
             calls += 1;
-            Err(anyhow!("speaker_embedding: timed out after 30s"))
+            // A real watchdog timeout; distinct context keeps speaker_embedding
+            // health untouched for the fallback test running in parallel.
+            crate::utils::ort_watchdog::run_with_timeout(
+                "test_coreml_timeout",
+                std::time::Duration::from_millis(20),
+                || {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    Ok(())
+                },
+            )
         });
-        assert!(r.is_err());
+        let err = r.unwrap_err();
+        assert!(err
+            .downcast_ref::<crate::utils::ort_watchdog::OrtInitTimedOut>()
+            .is_some());
         assert_eq!(calls, 1);
     }
 

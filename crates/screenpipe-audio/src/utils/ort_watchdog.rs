@@ -31,6 +31,26 @@ use std::time::Duration;
 /// on a working machine, yet bounds the boot stall on a hung runtime.
 pub const ORT_INIT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Error returned when the guarded call outlives its budget, so callers can
+/// tell a hung runtime from an ordinary init failure by downcasting.
+#[derive(Debug)]
+pub struct OrtInitTimedOut {
+    context: String,
+    timeout: Duration,
+}
+
+impl std::fmt::Display for OrtInitTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: timed out after {:?} (likely an ONNX Runtime init hang on this host)",
+            self.context, self.timeout
+        )
+    }
+}
+
+impl std::error::Error for OrtInitTimedOut {}
+
 /// Run a blocking closure on a dedicated thread, returning an error if it does
 /// not complete within `timeout`. On timeout the worker thread is intentionally
 /// abandoned (a hung native call cannot be cancelled) — the cost is one leaked
@@ -57,9 +77,10 @@ where
         Ok(Ok(value)) => (Ok(value), "ok"),
         Ok(Err(error)) => (Err(error), "init_failed"),
         Err(mpsc::RecvTimeoutError::Timeout) => (
-            Err(anyhow!(
-            "{context}: timed out after {timeout:?} (likely an ONNX Runtime init hang on this host)"
-        )),
+            Err(anyhow::Error::new(OrtInitTimedOut {
+                context: context.to_string(),
+                timeout,
+            })),
             "init_timed_out",
         ),
         Err(mpsc::RecvTimeoutError::Disconnected) => (
