@@ -332,7 +332,7 @@ impl PresetFallbackRegistry {
     /// Record failure from raw stderr/stdout content (for errors not caught
     /// by the structured parser).
     pub fn record_failure_from_output(&self, preset_id: &str, stderr: &str, stdout: &str) -> bool {
-        let combined = format!("{} {}", stderr, stdout).to_lowercase();
+        let combined = format!("{} {}", stderr, provider_error_text(stdout)).to_lowercase();
 
         // Bare "quota"/"billing" is deliberately avoided here: a transient rate
         // limit that merely mentions those words (checked below) must still fall
@@ -465,9 +465,65 @@ pub fn parse_preset_list(value: &serde_json::Value) -> Vec<String> {
     }
 }
 
+/// Provider errors reach stdout only as `errorMessage` fields on agent events.
+/// Everything else in stdout is the run transcript (prompt, skill text, tool
+/// results), and matching it tripped the breaker on ordinary words such as
+/// "quotations" containing "quota".
+fn provider_error_text(stdout: &str) -> String {
+    fn collect(value: &serde_json::Value, out: &mut String) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, v) in map {
+                    match (key.as_str(), v.as_str()) {
+                        ("errorMessage", Some(message)) => {
+                            out.push_str(message);
+                            out.push(' ');
+                        }
+                        _ => collect(v, out),
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| collect(v, out)),
+            _ => {}
+        }
+    }
+
+    let mut out = String::new();
+    for line in stdout.lines() {
+        if let Ok(event) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+            collect(&event, &mut out);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_transcript_words_do_not_trip_breaker() {
+        // 2026-11-29: skill text "draft quotations" in a missing_output run
+        // opened gpt-5-6-terra as credits_exhausted for every pipe.
+        let registry = fresh_registry("transcript_words_no_trip");
+        let stdout = r#"{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"draft quotations are proposals; insufficient credits? payment 402 429"}]}}"#;
+        assert!(!registry.record_failure_from_output(
+            "primary",
+            "pipe process exited successfully without a verified result",
+            stdout,
+        ));
+        let presets = vec!["primary".to_string(), "fallback".to_string()];
+        assert_eq!(registry.pick_preset(&presets), Some(("primary", 0)));
+    }
+
+    #[test]
+    fn test_stdout_error_message_still_trips_breaker() {
+        let registry = fresh_registry("stdout_error_message_trip");
+        let stdout = r#"{"type":"agent_end","messages":[{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429 rate_limit_exceeded"}]}"#;
+        assert!(registry.record_failure_from_output("primary", "", stdout));
+        let presets = vec!["primary".to_string(), "fallback".to_string()];
+        assert_eq!(registry.pick_preset(&presets), Some(("fallback", 1)));
+    }
 
     #[test]
     fn test_parse_preset_list_string() {
