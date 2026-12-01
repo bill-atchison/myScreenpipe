@@ -632,6 +632,15 @@ async fn main() {
     // subprocesses are touched.
     windows_ca_bundle::install();
 
+    // Same problem on macOS: a TLS-inspecting VPN (e.g. GlobalProtect) re-signs
+    // traffic with a root that only the keychain trusts, so Pi's provider calls
+    // fail with SELF_SIGNED_CERT_IN_CHAIN. The bundled bun (and node) can verify
+    // against the macOS trust store directly; children inherit this.
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("NODE_USE_SYSTEM_CA").is_none() {
+        std::env::set_var("NODE_USE_SYSTEM_CA", "1");
+    }
+
     // Detect pre-AVX2 CPUs once, before the engine boots. The exe itself is
     // baseline-safe; whisper (and non-Windows Qwen) kernels are AVX2-compiled and gated at
     // runtime in screenpipe-audio. This flag drives the "compatibility mode"
