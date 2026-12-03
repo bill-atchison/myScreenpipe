@@ -4587,6 +4587,7 @@ impl PipeManager {
                 .as_ref()
                 .map(|event| (event.name.as_str(), &event.data)),
         );
+        let prompt = with_execution_identity(prompt, name, exec_id, trigger);
         let pipe_name = name.to_string();
 
         // Mark running in DB
@@ -5304,6 +5305,7 @@ impl PipeManager {
                 combined_context.as_deref(),
                 event_context.map(|event| (event.name.as_str(), &event.data)),
             );
+            let prompt = with_execution_identity(prompt, name, exec_id, trigger);
             let shared_pid_for_kill = shared_pid.clone();
 
             // Mark as running in DB
@@ -7465,6 +7467,8 @@ impl PipeManager {
                         if let (Some(ref store), Some(id)) = (&store_ref, exec_id) {
                             let _ = store.set_execution_running(id, None).await;
                         }
+                        let prompt =
+                            with_execution_identity(prompt, &pipe_name, exec_id, &trigger);
 
                         let shared_pid_for_kill = shared_pid.clone();
                         spawn_pid_watcher(
@@ -8309,6 +8313,28 @@ fn mcp_allowlist_arg(allowlist: &[String]) -> Option<&[String]> {
     } else {
         Some(allowlist)
     }
+}
+
+/// Add the run's execution id and trigger under the header's `Pipe name:` line.
+/// Without them a pipe must look itself up via `GET /pipes/{name}`, a record
+/// that repeats the whole prompt and can be truncated out of a tool result.
+fn with_execution_identity(
+    mut prompt: String,
+    pipe_name: &str,
+    execution_id: Option<i64>,
+    trigger: &str,
+) -> String {
+    let Some(id) = execution_id else {
+        return prompt;
+    };
+    let anchor = format!("Pipe name: {pipe_name}\n");
+    if let Some(at) = prompt.find(&anchor) {
+        prompt.insert_str(
+            at + anchor.len(),
+            &format!("Execution id: {id}\nTrigger: {trigger}\n"),
+        );
+    }
+    prompt
 }
 
 /// Build the dynamic user prompt for a pipe.
@@ -14142,6 +14168,22 @@ Run the scheduled task.
     }
 
     // -- render_prompt_with_port -------------------------------------------
+
+    #[test]
+    fn test_execution_identity_follows_pipe_name() {
+        // 2026-12-02: day-recap could not find its own execution id in a
+        // truncated GET /pipes/day-recap response and skipped its email.
+        let header = "Run date: 2026-12-02\nPipe name: day-recap\n\nDo the work described above now.";
+        let prompt = with_execution_identity(header.to_string(), "day-recap", Some(11818), "scheduled");
+        assert_eq!(
+            prompt,
+            "Run date: 2026-12-02\nPipe name: day-recap\nExecution id: 11818\nTrigger: scheduled\n\nDo the work described above now."
+        );
+        assert_eq!(
+            with_execution_identity(header.to_string(), "day-recap", None, "scheduled"),
+            header
+        );
+    }
 
     #[test]
     fn test_render_prompt_uses_port() {
