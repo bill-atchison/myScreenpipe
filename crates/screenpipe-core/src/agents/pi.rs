@@ -675,20 +675,58 @@ fn fallback_cloud_models() -> serde_json::Value {
 pub(crate) const MALFORMED_TOOL_USE_ERROR: &str =
     "provider_protocol_error: assistant ended with toolUse but emitted no executable tool call";
 
+pub(crate) const TEXT_TOOL_CALL_ERROR: &str =
+    "provider_protocol_error: assistant wrote a tool call as text instead of calling the tool";
+
+/// True when the text is nothing but a tool call serialized as JSON, e.g.
+/// ```` ```json {"name":"bash","arguments":{...}} ``` ````. Some local models
+/// (qwen2.5-coder via Ollama) do this and stop, which otherwise reads as a
+/// successful final answer.
+fn is_text_tool_call(text: &str) -> bool {
+    let mut body = text.trim();
+    if let Some(rest) = body.strip_prefix("```") {
+        body = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+        body = body.strip_suffix("```").unwrap_or(body).trim();
+    }
+    let Ok(serde_json::Value::Object(call)) = serde_json::from_str::<serde_json::Value>(body)
+    else {
+        return false;
+    };
+    call.get("name").is_some_and(|name| name.is_string())
+        && (call.get("arguments").is_some_and(|a| a.is_object())
+            || call.get("parameters").is_some_and(|a| a.is_object()))
+}
+
 pub(crate) fn pi_event_protocol_error(event: &serde_json::Value) -> Option<&'static str> {
     if event.get("type").and_then(|value| value.as_str()) != Some("message_end") {
         return None;
     }
     let message = event.get("message")?;
-    if message.get("role").and_then(|value| value.as_str()) != Some("assistant")
-        || message.get("stopReason").and_then(|value| value.as_str()) != Some("toolUse")
-    {
+    if message.get("role").and_then(|value| value.as_str()) != Some("assistant") {
+        return None;
+    }
+    let content = message.get("content").and_then(|value| value.as_array());
+    let stop_reason = message.get("stopReason").and_then(|value| value.as_str());
+
+    if stop_reason == Some("stop") {
+        let blocks = content.map(Vec::as_slice).unwrap_or_default();
+        let has_tool_call = blocks
+            .iter()
+            .any(|block| block.get("type").and_then(|v| v.as_str()) == Some("toolCall"));
+        let texts: Vec<&str> = blocks
+            .iter()
+            .filter(|block| block.get("type").and_then(|v| v.as_str()) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(|v| v.as_str()))
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        let only_text_tool_calls = !texts.is_empty() && texts.iter().all(|t| is_text_tool_call(t));
+        return (!has_tool_call && only_text_tool_calls).then_some(TEXT_TOOL_CALL_ERROR);
+    }
+    if stop_reason != Some("toolUse") {
         return None;
     }
 
-    let has_executable_call = message
-        .get("content")
-        .and_then(|value| value.as_array())
+    let has_executable_call = content
         .map(|content| {
             content.iter().any(|block| {
                 block.get("type").and_then(|value| value.as_str()) == Some("toolCall")
@@ -5406,6 +5444,41 @@ mod tests {
             }
         });
         assert_eq!(pi_event_protocol_error(&valid), None);
+    }
+
+    #[test]
+    fn tool_call_written_as_text_is_a_protocol_error() {
+        let final_text = |text: &str| {
+            json!({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "stop",
+                    "content": [{"type": "text", "text": text}]
+                }
+            })
+        };
+
+        // qwen2.5-coder via Ollama, 2026-11-29/30: fenced JSON call, then stop.
+        let fenced = final_text(
+            "```json\n{\"name\": \"bash\", \"arguments\": {\"command\": \"date\"}}\n```",
+        );
+        assert_eq!(pi_event_protocol_error(&fenced), Some(TEXT_TOOL_CALL_ERROR));
+        let bare = final_text(r#"{"name": "Run a shell command", "parameters": {"cmd": "ls"}}"#);
+        assert_eq!(pi_event_protocol_error(&bare), Some(TEXT_TOOL_CALL_ERROR));
+
+        // Real final answers stay successful, including JSON that is not a call.
+        assert_eq!(pi_event_protocol_error(&final_text("Report saved.")), None);
+        assert_eq!(
+            pi_event_protocol_error(&final_text(r#"{"name": "day-recap", "status": "ok"}"#)),
+            None
+        );
+        assert_eq!(
+            pi_event_protocol_error(&final_text(
+                "Next I'll run:\n{\"name\": \"bash\", \"arguments\": {}}"
+            )),
+            None
+        );
     }
 
     #[test]

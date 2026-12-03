@@ -12947,6 +12947,27 @@ Run the scheduled task.
     }
 
     #[test]
+    fn text_tool_call_final_answer_is_not_completed() {
+        let msg = serde_json::json!({"role":"assistant","stopReason":"stop","content":[
+            {"type":"text","text":"```json\n{\"name\": \"bash\", \"arguments\": {\"command\": \"date\"}}\n```"}
+        ]});
+        let stdout = [
+            serde_json::json!({"type":"message_end","message":msg}),
+            serde_json::json!({"type":"agent_end","messages":[msg]}),
+        ]
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let classified = classify_pipe_process_result(true, false, "", &stdout);
+
+        assert_eq!(classified.status, "failed");
+        assert!(!classified.success);
+        assert_eq!(classified.error_type.as_deref(), Some("provider_protocol"));
+        assert!(classified.stderr.contains("tool call as text"));
+    }
+
+    #[test]
     fn successful_exit_without_output_is_not_completed() {
         let classified = classify_pipe_process_result(true, false, "", "");
 
