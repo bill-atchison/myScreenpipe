@@ -70,8 +70,32 @@ mod tests {
         persist_recovered_enterprise_device_config, read_enterprise_config_from_path,
         notification_belongs_to_overlay, recovery_anchor_license_key, save_enterprise_team_config,
         scan_chat_entries_by_mtime, shortcut_overlay_hidden_by_choice,
-        should_resume_snoozed_overlay, EnterpriseFileConfig, RecoveredEnterpriseDeviceConfig,
+        should_resume_snoozed_overlay, suppress_shortcut_overlay_for_policy, EnterpriseFileConfig,
+        RecoveredEnterpriseDeviceConfig,
     };
+
+    #[test]
+    fn shortcut_reminder_uses_boot_config_for_both_sockets() {
+        let settings = crate::store::SettingsStore::default();
+        for (api_key, suffix) in [
+            (Some("fixture/+?".to_owned()), "?token=fixture%2F%2B%3F"),
+            (None, ""),
+        ] {
+            let context = crate::recording::LocalApiContext {
+                port: 3041,
+                api_key,
+            };
+            let payload = super::native_shortcut_reminder_payload(&settings, context);
+            assert_eq!(
+                payload["metrics_ws_url"],
+                format!("ws://127.0.0.1:3041/ws/metrics{suffix}")
+            );
+            assert_eq!(
+                payload["events_ws_url"],
+                format!("ws://127.0.0.1:3041/ws/meeting-overlay{suffix}")
+            );
+        }
+    }
 
     #[test]
     fn simplified_ui_cache_round_trips_without_becoming_fully_hidden() {
@@ -161,6 +185,15 @@ mod tests {
         assert!(shortcut_overlay_hidden_by_choice(true, Some(101), 100));
         assert!(!shortcut_overlay_hidden_by_choice(true, Some(100), 100));
         assert!(!shortcut_overlay_hidden_by_choice(true, None, 100));
+    }
+
+    #[test]
+    fn shortcut_overlay_respects_app_visibility_policy() {
+        assert!(suppress_shortcut_overlay_for_policy(true, false, false));
+        assert!(!suppress_shortcut_overlay_for_policy(false, false, false));
+        assert!(suppress_shortcut_overlay_for_policy(false, true, false));
+        assert!(!suppress_shortcut_overlay_for_policy(true, true, true));
+        assert!(!suppress_shortcut_overlay_for_policy(true, false, true));
     }
 
     #[test]
@@ -3317,7 +3350,7 @@ pub async fn set_onboarding_step(app_handle: tauri::AppHandle, step: String) -> 
 
     if !crate::should_skip_onboarding() && step == TRIAL_ACTIVATION_PAYWALL_STEP {
         let state = app_handle.state::<crate::recording::RecordingState>();
-        crate::recording::stop_capture(state, app_handle.clone()).await?;
+        crate::recording::stop_capture_with_reason(state, app_handle.clone(), "manual_pause").await?;
         let _ = app_handle.emit("trial-activation-state", "paywall");
     } else if step == TRIAL_ACTIVATION_UNLOCKED_STEP
         && previous_step.as_deref() == Some(TRIAL_ACTIVATION_PAYWALL_STEP)
@@ -3663,6 +3696,27 @@ fn shortcut_reminder_payload(
     map
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn native_shortcut_reminder_payload(
+    settings: &crate::store::SettingsStore,
+    context: crate::recording::LocalApiContext,
+) -> serde_json::Value {
+    let mut map = shortcut_reminder_payload(settings);
+    let query = context
+        .api_key
+        .as_deref()
+        .map(|key| format!("?token={}", urlencoding::encode(key)))
+        .unwrap_or_default();
+    for (field, path) in [
+        ("metrics_ws_url", "metrics"),
+        ("events_ws_url", "meeting-overlay"),
+    ] {
+        let url = format!("ws://127.0.0.1:{}/ws/{path}{query}", context.port);
+        map.insert(field.into(), serde_json::Value::String(url));
+    }
+    serde_json::Value::Object(map)
+}
+
 /// Whether the user's persistent choice or temporary snooze hides the normal
 /// shortcut reminder. Confirmed recording incidents bypass this predicate and
 /// use the same small surface only for recovery.
@@ -3788,6 +3842,22 @@ pub async fn show_shortcut_reminder(
     show_shortcut_reminder_impl(app_handle, true, true).await
 }
 
+fn suppress_shortcut_overlay_for_policy(
+    app_ui_hidden: bool,
+    dormant: bool,
+    simplified_ui: bool,
+) -> bool {
+    (app_ui_hidden || dormant) && !simplified_ui
+}
+
+pub(crate) fn shortcut_overlay_suppressed_by_policy() -> bool {
+    suppress_shortcut_overlay_for_policy(
+        crate::enterprise_policy::is_app_ui_hidden(),
+        crate::headless::is_dormant(),
+        crate::enterprise_policy::is_simplified_ui(),
+    )
+}
+
 /// Shared body of `show_shortcut_reminder`.
 ///
 /// The recording-health incident path (overlay_health.rs) calls this with both
@@ -3805,6 +3875,10 @@ pub(crate) async fn show_shortcut_reminder_impl(
     // handshake; the webview fallback shows immediately on every platform.
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = wait_for_server;
+
+    if shortcut_overlay_suppressed_by_policy() {
+        return Ok(());
+    }
 
     let label = "shortcut-reminder";
 
@@ -3850,8 +3924,7 @@ pub(crate) async fn show_shortcut_reminder_impl(
             use crate::recording::RecordingState;
             use std::time::Duration;
 
-            // Startup runs before the engine binds :3030. Without waiting, Swift gets no
-            // `metrics_ws_url` and retries /ws/metrics without ?token= when API auth is on.
+            // Give startup time to resolve auth and bind the listener.
             // Wait for server **core** (not only API key): when auth is disabled, key may stay
             // None and we must not spin until the 90s timeout.
             if wait_for_server {
@@ -3870,7 +3943,7 @@ pub(crate) async fn show_shortcut_reminder_impl(
                     }
                     if waited >= MAX_WAIT {
                         warn!(
-                            "native shortcut reminder: server core not ready after {:?} — pass authenticated metrics URLs to Swift after overlay is reopened",
+                            "native shortcut reminder: server core not ready after {:?} — using startup configuration for overlay sockets",
                             MAX_WAIT
                         );
                         break;
@@ -3880,29 +3953,15 @@ pub(crate) async fn show_shortcut_reminder_impl(
                 }
             }
 
-            let mut map = shortcut_reminder_payload(&store);
-            if let Some(state) = app_handle.try_state::<RecordingState>() {
-                let guard = state.server.lock().await;
-                if let Some(ref core) = *guard {
-                    let mut metrics_ws_url = format!("ws://127.0.0.1:{}/ws/metrics", core.port);
-                    let mut events_ws_url =
-                        format!("ws://127.0.0.1:{}/ws/meeting-overlay", core.port);
-                    if let Some(ref key) = core.local_api_key {
-                        let enc = urlencoding::encode(key);
-                        metrics_ws_url = format!("{}?token={}", metrics_ws_url, enc);
-                        events_ws_url = format!("{}?token={}", events_ws_url, enc);
-                    }
-                    map.insert(
-                        "metrics_ws_url".to_string(),
-                        serde_json::json!(metrics_ws_url),
-                    );
-                    map.insert(
-                        "events_ws_url".to_string(),
-                        serde_json::json!(events_ws_url),
-                    );
-                }
+            // The listener can already be serving requests while capture startup
+            // still owns the server slot. Use the same resolved port and key as
+            // the engine so native retries work even after the wait expires.
+            let context = crate::recording::local_api_context_from_app(&app_handle);
+            let native_payload = native_shortcut_reminder_payload(&store, context).to_string();
+            // Policy or another Quit can hide the UI while we wait for the engine.
+            if shortcut_overlay_suppressed_by_policy() {
+                return Ok(());
             }
-            let native_payload = serde_json::Value::Object(map).to_string();
             if native_shortcut_reminder::show(Some(&native_payload)) {
                 native_actions::track_native_overlay_event(
                     &app_handle,
@@ -4339,6 +4398,7 @@ pub(crate) fn notification_belongs_to_overlay(notification_type: Option<&str>) -
 /// Join and open-note cards share the same logical bounds on every surface.
 const MEETING_CARD_WIDTH: f64 = 460.0;
 const MEETING_CARD_HEIGHT: f64 = 124.0;
+const MEETING_OVERLAP_PEEK: f64 = 5.0;
 
 fn shortcut_overlay_scale(size: &str) -> f64 {
     match size {
@@ -4348,16 +4408,16 @@ fn shortcut_overlay_scale(size: &str) -> f64 {
     }
 }
 
-fn meeting_notification_card_size(scale: f64) -> (f64, f64) {
+fn meeting_notification_card_size(scale: f64, overlap_count: usize) -> (f64, f64) {
     (
         MEETING_CARD_WIDTH * scale,
-        MEETING_CARD_HEIGHT * scale,
+        (MEETING_CARD_HEIGHT + MEETING_OVERLAP_PEEK * overlap_count as f64) * scale,
     )
 }
 
 #[cfg(test)]
 fn meeting_join_notification_size(scale: f64) -> (f64, f64) {
-    meeting_notification_card_size(scale)
+    meeting_notification_card_size(scale, 0)
 }
 
 fn meeting_notification_card_payload(payload: &str, scale: f64) -> String {
@@ -4375,7 +4435,19 @@ fn meeting_join_notification_payload(payload: &str, scale: f64) -> String {
     meeting_notification_card_payload(payload, scale)
 }
 
-#[cfg(any(test, target_os = "windows"))]
+fn meeting_overlap_count(payload: &str) -> usize {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return 0;
+    };
+    value["actions"].as_array()
+        .and_then(|actions| actions.iter().find(|action| action["type"] == "meeting_join" && action["url"].as_str().is_some_and(|url| !url.is_empty())))
+        .and_then(|join| join["overlappingMeetings"].as_array())
+        .map_or(0, |rows| rows.iter()
+            .filter(|row| row["title"].is_string() && row["detail"].is_string())
+            .take(2)
+            .count())
+}
+
 fn notification_is_meeting_join(payload: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(payload)
         .ok()
@@ -4434,6 +4506,10 @@ mod meeting_join_notification_tests {
         for (size, width, height) in expected {
             let scale = super::shortcut_overlay_scale(size);
             assert_eq!(super::meeting_join_notification_size(scale), (width, height));
+            assert_eq!(
+                super::meeting_notification_card_size(scale, 2),
+                (width, height + 10.0 * scale)
+            );
             let payload = super::meeting_join_notification_payload(
                 r#"{"id":"meeting","actions":[]}"#,
                 scale,
@@ -4566,15 +4642,16 @@ pub(crate) async fn deliver_notification_panel(
     // no native standalone panel, so only the overlay branch applies and
     // anything the pill refuses falls through to the webview panel below.
     let meeting_card = notification_is_meeting_card(&payload);
-    #[cfg(target_os = "windows")]
     let meeting_join = notification_is_meeting_join(&payload);
+    let payload = if meeting_join {
+        crate::notifications::meeting_join::with_preference(&app_handle, &payload)
+    } else {
+        payload
+    };
     #[cfg(target_os = "windows")]
     {
         native_actions::install_shortcut_action_callback(&app_handle);
-        // Use the shared web card for joins; the Win32 pill only supports a
-        // compact row and cannot render the provider/split-control layout.
-        if !meeting_join
-            && notification_belongs_to_overlay(notification_type.as_deref())
+        if notification_belongs_to_overlay(notification_type.as_deref())
             && native_shortcut_reminder::show_notification(&payload)
         {
             info!("meeting notification rendered from the shortcut overlay");
@@ -4623,7 +4700,7 @@ pub(crate) async fn deliver_notification_panel(
         1.0
     };
     let (window_width, window_height) = if meeting_card {
-        meeting_notification_card_size(overlay_scale)
+        meeting_notification_card_size(overlay_scale, meeting_overlap_count(&payload))
     } else {
         (340.0, 380.0)
     };

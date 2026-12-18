@@ -464,9 +464,10 @@ describe("AccountSection subscription/login gating", () => {
     expect(screen.queryByTestId(ACTIVE_CARD)).not.toBeInTheDocument();
     expect(screen.queryByTestId("account-data-sync-setting")).not.toBeInTheDocument();
     expect(screen.getByTestId("account-data-sync-locked")).toBeInTheDocument();
-    // Branch-3 named-plan badge still renders for the paying Basic user.
     expect(screen.getByText("Active")).toBeInTheDocument();
-    expect(screen.getByTestId("account-plan-standard")).toHaveAttribute(
+    const personalPlan = screen.getByTestId("account-plan-standard");
+    expect(personalPlan).toHaveTextContent("personal");
+    expect(personalPlan).toHaveAttribute(
       "data-current", "true",
     );
     expect(screen.queryByText(/One-time purchase/)).not.toBeInTheDocument();
@@ -604,6 +605,28 @@ describe("AccountSection subscription/login gating", () => {
       },
     };
   }
+
+  it.each([
+    { business_team: true },
+    { enterprise_account: { team_id: "recording-beta:example", role: "member" } },
+  ])("hides personal sync for Business workspace accounts", (account) => {
+    signInForDataSync();
+    Object.assign(mocks.state.user, account);
+    render(<AccountSection />);
+
+    expect(screen.queryByTestId("account-data-sync-setting")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("account-data-sync-locked")).not.toBeInTheDocument();
+  });
+
+  it("allows a Business workspace user to turn off already enabled personal upload", () => {
+    signInForDataSync();
+    mocks.state.user.business_team = true;
+    mocks.state.dataSyncEnabled = true;
+    mocks.dataSyncFetch.mockResolvedValue(new Response(JSON.stringify({ devices: [] })));
+    render(<AccountSection />);
+
+    expect(screen.getByRole("switch", { name: "Upload history from this device" })).toBeChecked();
+  });
 
   it("keeps an existing partial choice and enables both preferences with one write", async () => {
     signInForDataSync();

@@ -265,7 +265,6 @@
         "src/hd_recorder.rs",
         "src/high_fps_controller.rs",
         "src/hot_frame_cache.rs",
-        "src/recording_stream.rs",
         "src/snapshot_compaction.rs",
         "src/video_cache.rs",
         "src/video_utils.rs",
@@ -325,6 +324,7 @@
         "src/meeting_summary/finalizer.rs",
         "src/meeting_summary/notes.rs",
         "src/pipe_stream.rs",
+        "src/recording_stream.rs",
         "src/routes/activity_summary.rs",
         "src/routes/activity_summary_key_text_tests.rs",
         "src/routes/activity_summary_hybrid_tests.rs",
@@ -333,6 +333,7 @@
         "src/routes/connect_broker.rs",
         "src/routes/content.rs",
         "src/routes/data.rs",
+        "src/routes/data_sync_proxy.rs",
         "src/routes/elements.rs",
         "src/routes/frames.rs",
         "src/routes/health.rs",
@@ -810,6 +811,7 @@
         "tests/meeting_context_test.rs",
         "tests/meeting_end_generation_test.rs",
         "tests/meeting_end_reason_test.rs",
+        "tests/merge_meetings_missing_id_test.rs",
         "tests/meeting_transcript_dedup_test.rs",
         "tests/meeting_playback_regression_test.rs",
         "tests/output_audio_liveness_test.rs",
@@ -892,6 +894,7 @@
         "src/transcription/engine.rs",
         "src/transcription/handle_new_transcript.rs",
         "src/transcription/openai_compatible/batch.rs",
+        "src/transcription/text_utils.rs",
         "src/transcription/transcription_result.rs",
         "src/transcription/whisper/batch.rs",
         "src/transcription/whisper/detect_language.rs",
@@ -1167,6 +1170,7 @@
       "label": "Screen capture windowing, filtering, retry, and snapshots",
       "crate": "screenpipe-screen",
       "files": [
+        "src/browser_utils/macos.rs",
         "src/browser_utils/mod.rs",
         "src/capture_screenshot_by_window.rs",
         "src/frame_comparison.rs",
@@ -1247,6 +1251,7 @@
         "src/monitor/linux_wayland.rs",
         "src/monitor/macos.rs",
         "src/monitor/windows.rs",
+        "src/screenshot_privacy/gpu/d3d11.rs",
         "src/wgc_capture.rs"
       ],
       "platforms": [
@@ -1449,6 +1454,7 @@
         "src/platform/windows_uia.rs",
         "src/platform/windows_uia_tests.rs",
         "src/tree/windows.rs",
+        "src/tree/windows_uia_deadline.rs",
         "src/tree/windows_lines.rs"
       ],
       "platforms": [

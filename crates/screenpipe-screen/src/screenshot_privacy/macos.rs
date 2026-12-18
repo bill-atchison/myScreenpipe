@@ -86,10 +86,6 @@ fn observe_streaming_masks(
     dimensions: (u32, u32),
     policy: &Policy,
 ) -> anyhow::Result<SceneMetadata> {
-    ensure!(
-        cidre::ax::is_process_trusted(),
-        "Accessibility permission unavailable for streaming window events"
-    );
     let windows = snapshot(display)?;
     let detector = policy.sources.ignore_incognito_windows.then(|| {
         screenpipe_a11y::incognito::create_detector(policy.sources.enhanced_incognito_detection)
@@ -104,7 +100,6 @@ fn observe_streaming_masks(
         .into_iter()
         .filter(|surface| {
             policy.excluded_ids.contains(&surface.id)
-                || (is_dock(surface) && dock_masks.is_none())
                 || !window_allowed(
                     &policy.filters,
                     detector.as_deref(),
@@ -823,40 +818,122 @@ fn dock_masks(
     filters: &WindowFilters,
     detector: Option<&dyn screenpipe_a11y::incognito::IncognitoDetector>,
 ) -> Option<Vec<Surface>> {
-    use cidre::{ax, cf};
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dock_masks_inner(dock_pid, display, filters, detector)
+    }))
+    .ok()
+    .flatten()
+}
+
+// Read the C API's integer status directly. cidre's status enum cannot
+// represent every AX error and can abort before catch_unwind sees a panic.
+fn dock_ax_attribute(
+    element: accessibility_sys::AXUIElementRef,
+    attribute: &'static str,
+) -> Result<core_foundation::base::CFType, accessibility_sys::AXError> {
+    use accessibility_sys::{
+        kAXErrorAttributeUnsupported as AX_UNSUPPORTED, kAXErrorNoValue as AX_NO_VALUE,
+        kAXErrorSuccess as AX_SUCCESS, AXUIElementCopyAttributeValue,
+    };
+    use core_foundation::{
+        base::{CFType, CFTypeRef, TCFType},
+        string::CFString,
+    };
+
+    let attribute_name = CFString::from_static_string(attribute);
+    let mut value: CFTypeRef = std::ptr::null();
+    let status = unsafe {
+        AXUIElementCopyAttributeValue(element, attribute_name.as_concrete_TypeRef(), &mut value)
+    };
+    match status {
+        AX_SUCCESS if !value.is_null() => {
+            // A successful copy transfers one retained reference to the caller.
+            Ok(unsafe { CFType::wrap_under_create_rule(value) })
+        }
+        AX_SUCCESS | AX_NO_VALUE => Err(AX_NO_VALUE),
+        AX_UNSUPPORTED => Err(status),
+        _ => {
+            static REPORTED: std::sync::Once = std::sync::Once::new();
+            REPORTED.call_once(|| {
+                tracing::warn!(
+                    status,
+                    attribute,
+                    "Dock AX read failed; masking the whole Dock"
+                );
+            });
+            Err(status)
+        }
+    }
+}
+
+fn dock_masks_inner(
+    dock_pid: Option<i32>,
+    display: cidre::cg::Rect,
+    filters: &WindowFilters,
+    detector: Option<&dyn screenpipe_a11y::incognito::IncognitoDetector>,
+) -> Option<Vec<Surface>> {
+    use accessibility_sys::{
+        kAXChildrenAttribute, kAXErrorAttributeUnsupported as AX_UNSUPPORTED,
+        kAXErrorNoValue as AX_NO_VALUE, kAXErrorSuccess, kAXPositionAttribute, kAXSizeAttribute,
+        kAXSubroleAttribute, kAXTitleAttribute, AXUIElementGetTypeID, AXUIElementRef,
+        AXUIElementSetMessagingTimeout,
+    };
+    use core_foundation::{
+        array::CFArray,
+        base::{CFGetTypeID, TCFType},
+        string::CFString,
+    };
+
     let Some(pid) = dock_pid else {
         return Some(Vec::new());
     };
-    if !ax::is_process_trusted() {
+    if !cidre::ax::is_process_trusted() {
         return None;
     }
-    let app = ax::UiElement::with_app_pid(pid);
-    app.set_messaging_timeout_secs(0.1).ok()?;
-    let groups = app.children().ok()?;
-    let windows = window_list(display, core_graphics::window::kCGWindowListOptionAll).ok()?;
-    let text = |element: &ax::UiElement, attr: &ax::Attr| -> Option<String> {
-        let value = element.attr_value(attr).ok()?;
-        if value.get_type_id() != cf::String::type_id() {
-            return None;
-        }
-        let value: &cf::String = unsafe { std::mem::transmute(&*value) };
-        Some(value.to_string())
+    let app = cidre::ax::UiElement::with_app_pid(pid);
+    let app_ref = (app.as_ref() as *const cidre::ax::UiElement)
+        .cast_mut()
+        .cast();
+    let set_timeout = |element| {
+        (unsafe { AXUIElementSetMessagingTimeout(element, 0.1) } == kAXErrorSuccess).then_some(())
     };
+    let node = |value: *const std::ffi::c_void| {
+        // Each array owns its elements until the caller has finished with them.
+        (!value.is_null() && unsafe { CFGetTypeID(value) == AXUIElementGetTypeID() })
+            .then_some(value as AXUIElementRef)
+    };
+    set_timeout(app_ref)?;
+    let groups = dock_ax_attribute(app_ref, kAXChildrenAttribute)
+        .ok()?
+        .downcast_into::<CFArray>()?;
+    let windows = window_list(display, core_graphics::window::kCGWindowListOptionAll).ok()?;
     let mut masks = Vec::new();
     let mut seen = 0;
     for group in groups.iter() {
-        group.set_messaging_timeout_secs(0.1).ok()?;
-        let children = group.children().ok()?;
+        let group = node(*group)?;
+        set_timeout(group)?;
+        let children = dock_ax_attribute(group, kAXChildrenAttribute)
+            .ok()?
+            .downcast_into::<CFArray>()?;
         for tile in children.iter() {
             seen += 1;
             if seen > 512 {
                 return None;
             }
-            tile.set_messaging_timeout_secs(0.1).ok()?;
-            if text(tile, ax::attr::subrole()).as_deref() != Some("AXMinimizedWindowDockItem") {
+            let tile = node(*tile)?;
+            set_timeout(tile)?;
+            let subrole = match dock_ax_attribute(tile, kAXSubroleAttribute) {
+                Ok(value) => value.downcast_into::<CFString>()?,
+                Err(AX_NO_VALUE | AX_UNSUPPORTED) => continue,
+                Err(_) => return None,
+            };
+            if subrole.to_string() != "AXMinimizedWindowDockItem" {
                 continue;
             }
-            let title = text(tile, ax::attr::title())?;
+            let title = dock_ax_attribute(tile, kAXTitleAttribute)
+                .ok()?
+                .downcast_into::<CFString>()?
+                .to_string();
             let matches: Vec<_> = windows.iter().filter(|w| w.title == title).collect();
             if !matches.is_empty()
                 && matches
@@ -865,8 +942,18 @@ fn dock_masks(
             {
                 continue;
             }
-            let pos = tile.pos().ok()?.cg_point()?;
-            let size = tile.size().ok()?.cg_size()?;
+            let pos_value = dock_ax_attribute(tile, kAXPositionAttribute).ok()?;
+            let size_value = dock_ax_attribute(tile, kAXSizeAttribute).ok()?;
+            let value_type = cidre::ax::Value::type_id();
+            if pos_value.type_of() != value_type || size_value.type_of() != value_type {
+                return None;
+            }
+            // The CF type checks above establish AXValue, and the owners stay
+            // in scope while the borrowed values are decoded.
+            let pos =
+                unsafe { &*pos_value.as_CFTypeRef().cast::<cidre::ax::Value>() }.cg_point()?;
+            let size =
+                unsafe { &*size_value.as_CFTypeRef().cast::<cidre::ax::Value>() }.cg_size()?;
             if ![pos.x, pos.y, size.width, size.height]
                 .iter()
                 .all(|v| v.is_finite())
@@ -996,7 +1083,6 @@ impl PreparedFrame {
     ) -> Self {
         #[cfg(feature = "screenshot-benchmark")]
         let benchmark_sequence = Some(pixels.1);
-        let base = scene.as_ref().map(|_| pixels);
         Self {
             #[cfg(feature = "screenshot-benchmark")]
             benchmark_sequence,
@@ -1004,7 +1090,7 @@ impl PreparedFrame {
             scene: scene.unwrap_or_default(),
             width,
             height,
-            base,
+            base: Some(pixels),
             operations: Vec::new(),
             captured_at,
             native_timestamp,
@@ -1240,9 +1326,7 @@ async fn prepare(
     let allowed: Vec<bool> = before
         .iter()
         .map(|s| {
-            native(s).is_some()
-                && !policy.excluded_ids.contains(&s.id)
-                && !(Some(s.pid) == dock_pid && s.layer == 20 && dock_before.is_none())
+            !policy.excluded_ids.contains(&s.id)
                 && window_allowed(filters, detector.as_deref(), &s.app, &s.title, s.pid)
         })
         .collect();
@@ -1319,14 +1403,18 @@ async fn prepare(
             // Restore only the affected part of an allowed foreground surface.
             // Capturing its native pixels preserves translucent corners without
             // revealing excluded pixels or repainting unrelated foreground UI.
-            let window = native(surface).ok_or_else(|| anyhow!("allowed window disappeared"))?;
-            let filter = sc::ContentFilter::with_desktop_independent_window(window);
-            let pixels = sample_window_layer(&filter, rect.width as usize, rect.height as usize)
-                .await
-                .map_err(|error| error.context("allowed foreground restoration sampling"))?;
-            captured_at = captured_at.max(pixels.captured_at);
-            native_timestamp &= pixels.native_timestamp;
-            operations.push(Draw::Restore(rect, pixels));
+            if let Some(window) = native(surface) {
+                let filter = sc::ContentFilter::with_desktop_independent_window(window);
+                let pixels =
+                    sample_window_layer(&filter, rect.width as usize, rect.height as usize)
+                        .await
+                        .map_err(|error| {
+                            error.context("allowed foreground restoration sampling")
+                        })?;
+                captured_at = captured_at.max(pixels.captured_at);
+                native_timestamp &= pixels.native_timestamp;
+                operations.push(Draw::Restore(rect, pixels));
+            }
         }
     }
     if let Some(masks) = &dock_before {
@@ -1364,7 +1452,7 @@ async fn prepare(
         .map_err(|e| anyhow!("window revalidation: {e:?}"))?;
     let after_windows = after.windows();
     for (s, ok) in before.iter().zip(&allowed) {
-        if *ok {
+        if *ok && native(s).is_some() {
             if !after_windows.iter().any(|w| {
                 w.id() == s.id
                     && w.is_on_screen()
@@ -1438,6 +1526,15 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::oneshot;
+
+    #[test]
+    fn dock_ax_read_returns_an_integer_error_for_an_unsupported_attribute() {
+        let element = cidre::ax::UiElement::sys_wide();
+        let element_ref = (element.as_ref() as *const cidre::ax::UiElement)
+            .cast_mut()
+            .cast();
+        assert!(dock_ax_attribute(element_ref, "AXScreenpipeUnsupportedAttribute").is_err());
+    }
 
     fn surface(app: &str, title: &str) -> Surface {
         Surface {
@@ -1666,15 +1763,15 @@ mod tests {
         assert_eq!(image.get_pixel(3, 3).0, [0, 0, 0, 255]);
         assert_eq!(image.get_pixel(7, 3).0, [0, 255, 255, 255]);
 
-        let warming_up = PreparedFrame::streaming(policy, None, 8, 8, make_pixels(), at, true)
+        let unconfirmed = PreparedFrame::streaming(policy, None, 8, 8, make_pixels(), at, true)
             .render(0)
             .unwrap();
-        assert_eq!(warming_up.captured_at, at);
-        assert!(warming_up
+        assert_eq!(unconfirmed.captured_at, at);
+        assert!(unconfirmed
             .image
             .into_rgba8()
             .pixels()
-            .all(|pixel| pixel.0 == [0, 0, 0, 255]));
+            .all(|pixel| pixel.0 == [0, 255, 255, 255]));
     }
 
     #[test]

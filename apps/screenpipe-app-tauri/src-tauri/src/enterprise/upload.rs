@@ -167,28 +167,8 @@ impl EnterpriseUploadMode {
         ingest_url: &str,
         purpose: ModeResolution,
     ) -> Result<Option<Self>, EnterpriseSyncError> {
-        // Explicit env override — for MDM rollouts and local testing.
-        // Only takes effect when set to a non-default value; the empty /
-        // default case falls through to server resolution.
-        if let Ok(raw) = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_MODE") {
-            let normalized = raw.trim().to_ascii_lowercase();
-            if !normalized.is_empty()
-                && normalized != "screenpipe_write"
-                && normalized != "hosted_ingest"
-                && normalized != "auto"
-            {
-                if let Some(mode) = Self::from_env_for(ingest_url, purpose)? {
-                    tracing::info!(
-                        "enterprise sync: upload mode taken from \
-                         SCREENPIPE_ENTERPRISE_UPLOAD_MODE env override ({})",
-                        normalized
-                    );
-                    return Ok(Some(mode));
-                }
-                return Ok(Some(Self::Blocked(format!(
-                    "explicit enterprise upload mode '{normalized}' could not be configured"
-                ))));
-            }
+        if let Some(mode) = Self::explicit_override(ingest_url, purpose)? {
+            return Ok(Some(mode));
         }
 
         match fetch_desired_mode_from_server(license_key, ingest_url).await {
@@ -234,6 +214,43 @@ impl EnterpriseUploadMode {
                 Ok(None)
             }
         }
+    }
+
+    fn explicit_override(
+        ingest_url: &str,
+        purpose: ModeResolution,
+    ) -> Result<Option<Self>, EnterpriseSyncError> {
+        // Explicit env override — for MDM rollouts and local testing.
+        // Only takes effect when set to a non-default value; the empty /
+        // default case falls through to server resolution.
+        if let Ok(raw) = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_MODE") {
+            let normalized = raw.trim().to_ascii_lowercase();
+            if !normalized.is_empty()
+                && normalized != "screenpipe_write"
+                && normalized != "hosted_ingest"
+                && normalized != "auto"
+            {
+                if let Some(mode) = Self::from_env_for(ingest_url, purpose)? {
+                    tracing::info!(
+                        "enterprise sync: upload mode taken from \
+                         SCREENPIPE_ENTERPRISE_UPLOAD_MODE env override ({})",
+                        normalized
+                    );
+                    return Ok(Some(mode));
+                }
+                return Ok(Some(Self::Blocked(format!(
+                    "explicit enterprise upload mode '{normalized}' could not be configured"
+                ))));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn local_support_allowed(ingest_url: &str) -> bool {
+        matches!(
+            Self::explicit_override(ingest_url, ModeResolution::HostedSupport),
+            Ok(None | Some(Self::HostedIngest | Self::DirectReadable(_)))
+        )
     }
 
     pub fn from_env(ingest_url: &str) -> Option<Self> {
@@ -308,12 +325,16 @@ async fn fetch_desired_mode_from_server(
 ) -> Result<ServerModeHint, EnterpriseSyncError> {
     let endpoint = sibling_enterprise_endpoint(ingest_url, "storage-binding/mode");
     let client = super::enterprise_http_client_with_timeout(MODE_RESOLVE_TIMEOUT);
-    let resp = client
-        .get(&endpoint)
-        .header("x-license-key", license_key)
-        .send()
-        .await
-        .map_err(|e| EnterpriseSyncError::Network(e.to_string()))?;
+    let request = client.get(&endpoint).header("x-license-key", license_key);
+    let resp = super::send_enterprise_upload_request(
+        &client,
+        request,
+        &endpoint,
+        "/api/enterprise/storage-binding/mode",
+        "resolve Enterprise upload mode",
+    )
+    .await
+    .map_err(EnterpriseSyncError::Network)?;
     if matches!(
         resp.status(),
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
@@ -634,9 +655,10 @@ async fn run_ticketed_upload(
         .map_err(|e| EnterpriseSyncError::Ingest(format!("serialize complete: {e}")))?;
 
     let pipeline = TicketedPipeline::new(pipeline_cfg);
-    pipeline
+    let receipt = pipeline
         .upload(body, &manifest.content_type, &ticket_json, &complete_json)
         .await?;
+    crate::enterprise_policy::observe_policy_outdated_headers(&receipt.completion_headers);
     Ok(())
 }
 

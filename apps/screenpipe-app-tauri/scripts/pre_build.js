@@ -7,7 +7,6 @@ import { constants as fsConstants } from 'fs'
 import fs from 'fs/promises'
 import os from 'os'
 import path from 'path'
-import { setupOpenBlas } from './setup_openblas.js'
 import { stageMlxBundleResources } from './macos_bundle_sidecars.js'
 import { downloadFile, find7z } from './find_tools.js'
 import { ensureCachedDirectory, ensureCachedFile } from './native_dependency_cache.js'
@@ -983,8 +982,6 @@ if (platform == 'windows') {
 		}
 	}
 
-	exports.openBlas = await setupOpenBlas({ cwd, winArch })
-
 	// Copy VC143 CRT DLLs for Tauri bundle (required in CI; optional locally). Use arch matching current Windows (x64 or arm64).
 		const inCI = process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true';
 		if (inCI) {
@@ -1052,16 +1049,26 @@ if (process.env.GITHUB_ENV) {
 		const embed_metal = 'WHISPER_METAL_EMBED_LIBRARY=ON'
 		await fs.appendFile(process.env.GITHUB_ENV, embed_metal)
 	}
-	if (platform == 'windows') {
-		const openblas = `OPENBLAS_PATH=${exports.openBlas}\n`
-		console.log('Adding ENV', openblas)
-		await fs.appendFile(process.env.GITHUB_ENV, openblas)
-	}
 }
 
 
 // Near the end of the script, call these functions
 await copyBunBinary();
+
+const mastraPackage = path.resolve(cwd, '../../../packages/workflow-mastra')
+await $`bun install --frozen-lockfile`.cwd(mastraPackage)
+const mastraBundle = await Bun.build({
+	entrypoints: [path.join(mastraPackage, 'runner.ts')],
+	target: 'bun',
+	naming: 'workflow-mastra-runner.js',
+})
+// Tauri packages assets/* on every desktop platform.
+const mastraOutput = path.join(cwd, 'assets', 'workflow-mastra-runner.js')
+const mastraBytes = Buffer.from(await mastraBundle.outputs[0].arrayBuffer())
+const existingMastra = await fs.readFile(mastraOutput).catch(error => {
+	if (error.code !== 'ENOENT') throw error
+})
+if (!existingMastra?.equals(mastraBytes)) await fs.writeFile(mastraOutput, mastraBytes)
 
 // --dev or --build
 const action = process.argv?.[2]
@@ -1069,7 +1076,6 @@ if (action?.includes('--build') || action?.includes('--dev')) {
 	process.chdir(path.join(cwd, '..'))
 	process.env['FFMPEG_DIR'] = exports.ffmpeg
 	if (platform === 'windows') {
-		process.env['OPENBLAS_PATH'] = exports.openBlas
 		process.env['LIBCLANG_PATH'] = exports.libClang
 		process.env['PATH'] = `${process.env['PATH']};${exports.cmake}`
 	}

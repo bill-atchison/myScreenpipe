@@ -36,13 +36,12 @@ pub(crate) mod gpu_d3d11;
 
 use anyhow::{anyhow, Result};
 use image::{DynamicImage, RgbaImage};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use windows::{
-    core::{factory, Error as WindowsError, IInspectable, Interface},
-    Foundation::{EventRegistrationToken, TimeSpan, TypedEventHandler},
+    core::{factory, Error as WindowsError, IInspectable, Interface, HSTRING},
+    Foundation::{EventRegistrationToken, Metadata::ApiInformation, TimeSpan, TypedEventHandler},
     Graphics::{
         Capture::{
             Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
@@ -52,14 +51,14 @@ use windows::{
         SizeInt32,
     },
     Win32::{
-        Foundation::{BOOL, HMODULE, HWND, LPARAM, RECT, TRUE},
+        Foundation::{BOOL, HMODULE, LPARAM, RECT, TRUE},
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
             Direct3D11::{
                 D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
                 ID3D11Resource, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-                D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE, D3D11_USAGE_STAGING,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE, D3D11_USAGE_STAGING,
             },
             Dxgi::IDXGIDevice,
             Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
@@ -74,6 +73,7 @@ use windows::{
 const WINDOWS_TICKS_PER_SECOND: u64 = 10_000_000;
 
 const FRAME_POOL_BUFFERS: i32 = 2;
+pub(crate) const RECORDER_FRAME_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Compact counters used by the Windows capture probe and future resource telemetry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -155,8 +155,19 @@ fn native_interval_is_unavailable(error: &WindowsError) -> bool {
     )
 }
 
-fn should_attempt_fresh_override(capability: u8) -> bool {
+fn native_interval_may_be_set(capability: u8) -> bool {
     capability != NativeIntervalCapability::Unavailable as u8
+}
+
+fn native_interval_property_present() -> bool {
+    static PRESENT: OnceLock<bool> = OnceLock::new();
+    *PRESENT.get_or_init(|| {
+        ApiInformation::IsPropertyPresent(
+            &HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession"),
+            &HSTRING::from("MinUpdateInterval"),
+        )
+        .unwrap_or(true)
+    })
 }
 
 fn record_configured_interval_outcome(
@@ -537,73 +548,12 @@ struct LatestFrame {
     demand: CopyDemand,
 }
 
-// CreateForWindow can retain an ALPC port after the returned item is released.
-// Cache only a bounded set of keyed native targets, never sessions or pixels.
-struct PrivacyWindowItem {
-    window_id: u32,
-    pid: u32,
-    item: GraphicsCaptureItem,
-    closed: Arc<AtomicBool>,
-    closed_token: EventRegistrationToken,
-}
-
-impl Drop for PrivacyWindowItem {
-    fn drop(&mut self) {
-        let _ = self.item.RemoveClosed(self.closed_token);
-    }
-}
-
-fn privacy_window_items() -> &'static Mutex<VecDeque<PrivacyWindowItem>> {
-    static ITEMS: OnceLock<Mutex<VecDeque<PrivacyWindowItem>>> = OnceLock::new();
-    ITEMS.get_or_init(|| Mutex::new(VecDeque::new()))
-}
-
-fn privacy_window_item(window_id: u32, pid: u32) -> Result<GraphicsCaptureItem> {
-    let mut items = privacy_window_items()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    items.retain(|entry| {
-        !entry.closed.load(Ordering::Acquire) && (entry.window_id != window_id || entry.pid == pid)
-    });
-    if let Some(index) = items
-        .iter()
-        .position(|entry| entry.window_id == window_id && entry.pid == pid)
-    {
-        let entry = items.remove(index).expect("located item");
-        let item = entry.item.clone();
-        items.push_back(entry);
-        return Ok(item);
-    }
-    let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-    let item: GraphicsCaptureItem =
-        unsafe { interop.CreateForWindow(HWND(window_id as usize as *mut std::ffi::c_void))? };
-    let closed = Arc::new(AtomicBool::new(false));
-    let flag = closed.clone();
-    let closed_token = item.Closed(
-        &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
-            flag.store(true, Ordering::Release);
-            Ok(())
-        }),
-    )?;
-    const MAX_PRIVACY_ITEMS: usize = 8;
-    if items.len() == MAX_PRIVACY_ITEMS {
-        items.pop_front();
-    }
-    items.push_back(PrivacyWindowItem {
-        window_id,
-        pid,
-        item: item.clone(),
-        closed,
-        closed_token,
-    });
-    Ok(item)
-}
-
 /// Persistent WGC capture session that keeps a single GraphicsCaptureSession alive,
 /// eliminating the orange border flash caused by per-frame session create/destroy.
 pub struct PersistentCapture {
     session_id: u64,
-    preserve_alpha: bool,
+    // Only shader-source sessions need a CPU staging copy on fallback.
+    fallback_staging: Option<Mutex<Option<ID3D11Texture2D>>>,
     d3d: Arc<D3dContext>,
     item: GraphicsCaptureItem,
     session: GraphicsCaptureSession,
@@ -663,26 +613,11 @@ impl PersistentCapture {
                 .CreateForMonitor(h_monitor)
                 .map_err(|e| anyhow!("CreateForMonitor failed: {}", e))?
         };
-        Self::from_item(item, false, shader_source, streaming_headroom)
-    }
-
-    /// Capture only this window's compositor surface. Reuse only the keyed native
-    /// target; every call creates a new session and never retains pixels.
-    pub(crate) fn new_privacy_window(window_id: u32, pid: u32) -> Result<Self> {
-        let item = privacy_window_item(window_id, pid)?;
-        let result = Self::from_item(item, true, false, false);
-        if result.is_err() {
-            privacy_window_items()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .retain(|entry| entry.window_id != window_id || entry.pid != pid);
-        }
-        result
+        Self::from_item(item, shader_source, streaming_headroom)
     }
 
     fn from_item(
         item: GraphicsCaptureItem,
-        capture_initial_frame: bool,
         shader_source: bool,
         streaming_headroom: bool,
     ) -> Result<Self> {
@@ -702,13 +637,6 @@ impl PersistentCapture {
         )
         .map_err(|e| d3d.describe_err("CreateFreeThreaded", e))?;
 
-        // A newly created window session can emit its only frame before its
-        // caller starts waiting. Retain that first frame for a static window;
-        // ordinary persistent monitor sessions remain demand-driven as before.
-        let mut demand = CopyDemand::default();
-        if capture_initial_frame {
-            demand.request();
-        }
         let latest: Arc<(Mutex<LatestFrame>, Condvar)> = Arc::new((
             Mutex::new(LatestFrame {
                 texture: None,
@@ -720,7 +648,7 @@ impl PersistentCapture {
                 captured_at: chrono::Utc::now(),
                 pool_size: (item_size.Width, item_size.Height),
                 shader_source,
-                demand,
+                demand: CopyDemand::default(),
             }),
             Condvar::new(),
         ));
@@ -813,21 +741,35 @@ impl PersistentCapture {
             );
         }
         let requested_fps = crate::screenshot_rate::current();
-        let interval_ticks = configured_interval_ticks(requested_fps, streaming_headroom);
         let native_interval_status = AtomicU8::new(NativeIntervalStatus::NotAttempted as u8);
         let native_interval_capability = AtomicU8::new(NativeIntervalCapability::Unknown as u8);
-        let interval_outcome = session.SetMinUpdateInterval(TimeSpan {
-            Duration: interval_ticks,
-        });
-        record_configured_interval_outcome(
-            &stats,
-            &native_interval_status,
-            &native_interval_capability,
-            requested_fps,
-            interval_ticks,
-            ConfiguredIntervalCause::InitialSetup,
-            &interval_outcome,
-        );
+        if native_interval_property_present() {
+            let interval_ticks = configured_interval_ticks(requested_fps, streaming_headroom);
+            let interval_outcome = session.SetMinUpdateInterval(TimeSpan {
+                Duration: interval_ticks,
+            });
+            record_configured_interval_outcome(
+                &stats,
+                &native_interval_status,
+                &native_interval_capability,
+                requested_fps,
+                interval_ticks,
+                ConfiguredIntervalCause::InitialSetup,
+                &interval_outcome,
+            );
+        } else {
+            native_interval_capability.store(
+                NativeIntervalCapability::Unavailable as u8,
+                Ordering::Relaxed,
+            );
+            native_interval_status.store(
+                NativeIntervalStatus::UnsupportedOrFailed as u8,
+                Ordering::Relaxed,
+            );
+            stats
+                .native_interval_requested_fps
+                .store(requested_fps, Ordering::Relaxed);
+        }
 
         if let Err(e) = session.StartCapture() {
             cleanup_init_failure(Some(&session));
@@ -836,7 +778,7 @@ impl PersistentCapture {
 
         Ok(Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
-            preserve_alpha: capture_initial_frame,
+            fallback_staging: shader_source.then(Mutex::default),
             d3d,
             item,
             session,
@@ -1053,7 +995,7 @@ impl PersistentCapture {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let capability = self.native_interval_capability.load(Ordering::Acquire);
-        let override_applied = if !should_attempt_fresh_override(capability) {
+        let override_applied = if !native_interval_may_be_set(capability) {
             false
         } else {
             match self.session.SetMinUpdateInterval(TimeSpan { Duration: 0 }) {
@@ -1154,18 +1096,10 @@ impl PersistentCapture {
                 timeout,
                 FrameReadPolicy::CachedWhileRefreshing,
                 None,
-                |texture, width, height, qpc| {
+                |texture, width, height, qpc, deadline| {
                     let (masks, certain) = latest_masks(width, height, qpc)?;
-                    let Some(masks) = masks.as_deref().map(Vec::as_slice) else {
-                        return Ok((
-                            DynamicImage::ImageRgba8(RgbaImage::from_pixel(
-                                width,
-                                height,
-                                image::Rgba([0, 0, 0, 255]),
-                            )),
-                            None,
-                        ));
-                    };
+                    let has_mask_plan = masks.is_some();
+                    let masks = masks.as_deref().map_or(&[][..], Vec::as_slice);
                     if renderer.is_none() {
                         *renderer = Some(gpu_d3d11::Renderer::new(&self.d3d.device)?);
                         tracing::info!("D3D11 streaming screenshot masking active");
@@ -1174,11 +1108,21 @@ impl PersistentCapture {
                     let dims = (width, height);
                     let output =
                         crate::screenshot_privacy::gpu::snapshot_dimensions(dims, max_width);
-                    let image = renderer.render(&self.d3d, texture, Some(masks), dims, 0)?;
+                    let image =
+                        renderer.render(&self.d3d, texture, Some(masks), dims, 0, deadline)?;
                     let snapshot = (output != dims)
-                        .then(|| renderer.render(&self.d3d, texture, Some(masks), output, 1))
-                        .transpose()?;
-                    verified = certain;
+                        .then(|| {
+                            renderer.render(&self.d3d, texture, Some(masks), output, 1, deadline)
+                        })
+                        .and_then(|result| match result {
+                            Ok(snapshot) => Some(snapshot),
+                            Err(error) => {
+                                tracing::warn!(%error, screenshot_outcome = "full_frame_retained",
+                                    "Windows streaming GPU snapshot resize failed");
+                                None
+                            }
+                        });
+                    verified = has_mask_plan && certain;
                     Ok((image, snapshot))
                 },
             )?
@@ -1197,7 +1141,9 @@ impl PersistentCapture {
             timeout,
             policy,
             previous_sequence,
-            |texture, width, height, _| Ok((self.readback(texture, width, height)?, None)),
+            |texture, width, height, _, deadline| {
+                Ok((self.readback(texture, width, height, deadline)?, None))
+            },
         )
     }
 
@@ -1211,6 +1157,7 @@ impl PersistentCapture {
             u32,
             u32,
             i64,
+            Instant,
         ) -> Result<(DynamicImage, Option<DynamicImage>)>,
     ) -> Result<Option<NativeFrame>> {
         let deadline = Instant::now() + timeout;
@@ -1266,10 +1213,20 @@ impl PersistentCapture {
         // FrameArrived isn't blocked from swapping in newer frames meanwhile.
         drop(slot);
 
-        let decoded = decode(&texture, width, height, system_relative_time);
+        let decoded = decode(&texture, width, height, system_relative_time, deadline);
+        // The source texture is still usable when only its staging read timed out.
+        // Keep it available for fallback even if the desktop never delivers a newer frame.
+        let reusable_frame = decoded
+            .as_ref()
+            .err()
+            .is_none_or(|error| error.is::<gpu_d3d11::StagingReadbackDeadline>());
+        let decoded = decoded.map_err(|error| {
+            let detail = format!("{error:#}; WGC frame budget {} ms", timeout.as_millis());
+            error.context(detail)
+        });
         if let Ok(mut slot) = frame_lock.lock() {
             if !self.closed.load(Ordering::Acquire) && slot.pool_size == pool_size {
-                if slot.texture.is_none() && slot.sequence == sequence && decoded.is_ok() {
+                if slot.texture.is_none() && slot.sequence == sequence && reusable_frame {
                     slot.texture = Some(texture);
                     frame_ready.notify_all();
                 } else if slot.reusable.len() < 2 {
@@ -1333,6 +1290,12 @@ impl PersistentCapture {
         {
             return;
         }
+        if !native_interval_may_be_set(self.native_interval_capability.load(Ordering::Acquire)) {
+            self.stats
+                .native_interval_requested_fps
+                .store(requested_fps, Ordering::Release);
+            return;
+        }
         let _update = self
             .native_interval_update
             .lock()
@@ -1360,53 +1323,50 @@ impl PersistentCapture {
         );
     }
 
-    fn readback(&self, texture: &ID3D11Texture2D, width: u32, height: u32) -> Result<DynamicImage> {
-        let row_bytes = width as usize * 4;
-        let mut rgba = vec![0u8; row_bytes * height as usize];
-
-        {
-            let dst_resource: ID3D11Resource = texture
-                .cast()
-                .map_err(|e| anyhow!("cast staging texture to ID3D11Resource failed: {}", e))?;
-
-            let _context_guard = self.d3d.lock_context();
-            unsafe {
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                if let Err(e) =
-                    self.d3d
-                        .context
-                        .Map(&dst_resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                {
-                    // A failed Map is the readback-path symptom of device removal;
-                    // evict the device so the reinit this error triggers recovers.
-                    return Err(self.d3d.describe_err("Map staging texture", e));
-                }
-
-                let src_ptr = mapped.pData as *const u8;
-                for row in 0..height as usize {
-                    let src_offset = row * mapped.RowPitch as usize;
-                    let src_row = std::slice::from_raw_parts(src_ptr.add(src_offset), row_bytes);
-                    let dst_row = &mut rgba[row * row_bytes..(row + 1) * row_bytes];
-                    dst_row.copy_from_slice(src_row);
-                }
-
-                self.d3d.context.Unmap(&dst_resource, 0);
+    fn readback(
+        &self,
+        texture: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        deadline: Instant,
+    ) -> Result<DynamicImage> {
+        let size = (width, height);
+        let mut rgba = if let Some(staging) = &self.fallback_staging {
+            let mut staging = staging
+                .lock()
+                .map_err(|_| anyhow!("WGC fallback staging mutex poisoned"))?;
+            if staging
+                .as_ref()
+                .is_none_or(|current| texture_dimensions(current) != size)
+            {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { texture.GetDesc(&mut desc) };
+                *staging = Some(create_texture_like(
+                    &self.d3d.device,
+                    &desc,
+                    D3D11_USAGE_STAGING,
+                    D3D11_CPU_ACCESS_READ.0 as u32,
+                )?);
             }
-        } // context released — FrameArrived on every display can submit immediately
-
+            let staging = staging
+                .as_ref()
+                .expect("fallback staging texture initialized");
+            {
+                let _context_guard = self.d3d.lock_context();
+                unsafe { self.d3d.context.CopyResource(staging, texture) };
+            }
+            gpu_d3d11::read_staging_texture(&self.d3d, staging, size, deadline)?
+        } else {
+            gpu_d3d11::read_staging_texture(&self.d3d, texture, size, deadline)?
+        };
         // CPU conversion must not hold either the frame-slot or shared D3D context
         // lock. A large monitor's swizzle otherwise stalls callback submission for
         // unrelated displays and can turn capture pressure into dropped evidence.
-        for pixel in rgba.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-            if !self.preserve_alpha {
-                pixel[3] = 255;
-            }
+        for pixel in rgba.pixels_mut() {
+            pixel.0.swap(0, 2);
+            pixel[3] = 255;
         }
-
-        let img = RgbaImage::from_raw(width, height, rgba)
-            .ok_or_else(|| anyhow!("failed to build RgbaImage {}x{}", width, height))?;
-        Ok(DynamicImage::ImageRgba8(img))
+        Ok(DynamicImage::ImageRgba8(rgba))
     }
 
     /// Stop the persistent capture session. Idempotent — `Drop` calls it again after
@@ -1696,7 +1656,7 @@ mod tests {
             status.load(Ordering::Acquire),
             NativeIntervalStatus::UnsupportedOrFailed as u8
         );
-        assert!(!should_attempt_fresh_override(
+        assert!(!native_interval_may_be_set(
             capability.load(Ordering::Acquire)
         ));
 

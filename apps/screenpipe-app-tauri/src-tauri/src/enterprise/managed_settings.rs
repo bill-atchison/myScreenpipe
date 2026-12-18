@@ -314,6 +314,29 @@ fn persist_update_policy_store<R: tauri::Runtime>(
     persist_snapshot_store(store, &HashMap::new(), raw, &Map::new(), root, save).map(|_| ())
 }
 
+// Policy exclusions live only in enterpriseManagedSettings. The editable
+// top-level arrays belong to the employee, including built-in privacy defaults.
+fn additive_exclusion(key: &str) -> bool {
+    matches!(key, "ignoredWindows" | "ignoredUrls")
+}
+
+pub(crate) fn apply_exclusions(
+    settings: &mut screenpipe_config::RecordingSettings,
+    managed: &Value,
+) {
+    fn extend<T: serde::de::DeserializeOwned + PartialEq>(rules: &mut Vec<T>, policy: &Value) {
+        for raw in policy.as_array().into_iter().flatten() {
+            if let Ok(rule) = serde_json::from_value::<T>(raw.clone()) {
+                if !rules.contains(&rule) {
+                    rules.push(rule);
+                }
+            }
+        }
+    }
+    extend(&mut settings.ignored_windows, &managed["ignoredWindows"]);
+    extend(&mut settings.ignored_urls, &managed["ignoredUrls"]);
+}
+
 /// Reuse the catalog's engine classification for restart admission and receipt.
 fn engine_settings(current: &Value) -> Value {
     Value::Object(
@@ -323,14 +346,16 @@ fn engine_settings(current: &Value) -> Value {
             .map(|definition| {
                 (
                     definition.device_key.clone(),
-                    (if definition.policy_key == "streamingMode" {
+                    (if definition.policy_key == "streamingMode"
+                        || additive_exclusion(&definition.device_key)
+                    {
                         current[MANAGED_SETTINGS].get(&definition.device_key)
                     } else {
                         current.get(&definition.device_key)
                     })
-                        .or(definition.default_value.as_ref())
-                        .cloned()
-                        .unwrap_or(Value::Null),
+                    .or(definition.default_value.as_ref())
+                    .cloned()
+                    .unwrap_or(Value::Null),
                 )
             })
             .collect(),
@@ -341,8 +366,10 @@ fn engine_settings(current: &Value) -> Value {
 fn reconcile(locked: &HashMap<String, Value>, current: &Value) -> (Value, bool) {
     let mut managed = Map::new();
     for def in DEFINITIONS.iter() {
-        if matches!(def.policy_key.as_str(), "autoStartEnabled" | "streamingMode" | "screenshotFrameRate")
-            && !cfg!(any(target_os = "macos", target_os = "windows"))
+        if matches!(
+            def.policy_key.as_str(),
+            "autoStartEnabled" | "streamingMode" | "screenshotFrameRate"
+        ) && !cfg!(any(target_os = "macos", target_os = "windows"))
         {
             continue;
         }
@@ -360,7 +387,7 @@ fn reconcile(locked: &HashMap<String, Value>, current: &Value) -> (Value, bool) 
     }
     let mut next = current.clone();
     for (key, value) in &managed {
-        if key != "streamingMode" {
+        if key != "streamingMode" && !additive_exclusion(key) {
             next[key] = value.clone();
         }
     }
@@ -463,7 +490,11 @@ pub(crate) async fn apply(app: &tauri::AppHandle) -> Result<(), String> {
     }
     let _lifecycle = state.server_lifecycle.lock().await;
     let result = async {
-        if state.capture_intended() || state.server.lock().await.is_some() {
+        if crate::capture_session::CaptureSession::wants_raw_only() {
+            if state.capture_intended() || state.capture.lock().await.is_some() {
+                crate::recording::restart_raw_only_capture_for_settings(&state, app).await?;
+            }
+        } else if state.capture_intended() || state.server.lock().await.is_some() {
             crate::recording::stop_screenpipe_inner_with_reason(&state, "managed_settings_restart")
                 .await?;
             crate::recording::spawn_screenpipe_inner(&state, app.clone()).await?;
@@ -526,7 +557,28 @@ mod tests {
     }
 
     #[test]
-    fn update_policy_persists_without_a_webview_and_preserves_manual_mdm_and_employee_choice() {
+    fn search_after_quit_applies_without_restart_and_releases_to_employee_choice() {
+        let key = "keepSearchAvailableAfterQuit";
+        let initial = json!({ (key): true });
+        let (off, restart) = reconcile(&policy(json!({ (key): "false" })), &initial);
+        assert!(!restart);
+        assert_eq!(off[key], false);
+        assert_eq!(off[MANAGED_SETTINGS][key], false);
+
+        let (released, restart) = reconcile(&HashMap::new(), &off);
+        assert!(!restart);
+        assert!(released[MANAGED_SETTINGS].get(key).is_none());
+        assert_eq!(released[key], false);
+
+        let (on, restart) = reconcile(&policy(json!({ (key): "true" })), &released);
+        assert!(!restart);
+        assert_eq!(on[key], true);
+        assert_eq!(on[MANAGED_SETTINGS][key], true);
+    }
+
+    #[test]
+    fn update_policy_persists_without_a_webview_and_treats_mdm_as_manual_and_preserves_employee_choice(
+    ) {
         let root = tempfile::tempdir().unwrap();
         let app = tauri::test::mock_builder()
             .plugin(tauri_plugin_store::Builder::default().build())
@@ -572,7 +624,7 @@ mod tests {
             )
             .unwrap();
             let saved = store.get("settings").unwrap();
-            assert_eq!(saved["enterpriseAppUpdatePolicy"]["mode"], mode);
+            assert_eq!(saved["enterpriseAppUpdatePolicy"]["mode"], "manual");
             assert_eq!(saved["autoUpdate"], false);
         }
         persist_update_policy_store(
@@ -583,12 +635,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(store.get("settings").unwrap()["autoUpdate"], false);
-        // Removing the policy matches the frontend's conservative defaults.
-        persist_update_policy_store(store.as_ref(), &Value::Null, root.path(), save).unwrap();
-        assert_eq!(
-            store.get("settings").unwrap()["enterpriseAppUpdatePolicy"],
-            json!({"mode":"screenpipe","default_auto_update":false,"allow_employee_override":true,"channel":"enterprise"})
-        );
+        // Read back the persisted store as a fresh process would. A historical
+        // automatic preference cannot make Auto-detect or an unset policy opt in.
+        for raw in [json!({"mode":"auto_detect"}), Value::Null] {
+            persist_update_policy_store(store.as_ref(), &raw, root.path(), save).unwrap();
+            let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                saved["settings"]["enterpriseAppUpdatePolicy"],
+                json!({"mode":"manual","default_auto_update":false,"allow_employee_override":true,"channel":"enterprise"})
+            );
+        }
     }
 
     #[tokio::test]
@@ -673,7 +729,7 @@ mod tests {
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
             saved["settings"]["enterpriseAppUpdatePolicy"]["mode"],
-            "mdm"
+            "manual"
         );
         assert_eq!(saved["settings"]["aiPresets"], json!([]));
         assert_eq!(
@@ -868,7 +924,7 @@ mod tests {
         assert_eq!(config.audio_chunk_duration, 60);
         assert_eq!(config.capture_max_width, 1920);
         assert!(config.focused_window_screenshots);
-        assert_eq!(config.ignored_windows, vec!["Private"]);
+        assert!(config.ignored_windows.contains(&"Private".to_string()));
         assert_eq!(saved["settings"]["localRetentionDays"], 7);
         assert_eq!(saved["settings"]["listenOnLan"], true);
         assert_eq!(saved["settings"]["deviceId"], "unchanged-device");
@@ -894,7 +950,8 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn streaming_policy_and_sampling_are_independent_and_removal_disables_mode() {
         let current = json!({"screenshotFrameRate": 2, "idleCaptureIntervalMs": 5000});
-        let (configured, restart) = reconcile(&policy(json!({"screenshotFrameRate": 20})), &current);
+        let (configured, restart) =
+            reconcile(&policy(json!({"screenshotFrameRate": 20})), &current);
         assert!(restart);
         assert_eq!(configured["screenshotFrameRate"], 20);
         assert_eq!(configured["idleCaptureIntervalMs"], 5000);
@@ -946,6 +1003,46 @@ mod tests {
     }
 
     #[test]
+    fn exclusions_are_additive_and_refresh_without_a_webview() {
+        let mut current = json!(crate::store::SettingsStore::default());
+        current["ignoredWindows"] = json!(["Notes", "Shared"]);
+        current["ignoredUrls"] = json!(["personal.example"]);
+        let org = policy(json!({
+            "ignoredWindows": ["Payroll", "Shared"],
+            "ignoredUrls": ["personal.example", {"domain":"hr.example", "includeSubdomains":true, "excludedSubdomains":[]}]
+        }));
+        let (mut saved, changed) = reconcile(&org, &current);
+        assert!(changed);
+        assert_eq!(saved["ignoredWindows"], current["ignoredWindows"]);
+        assert_eq!(saved["ignoredUrls"], current["ignoredUrls"]);
+        assert!(!reconcile(&org, &saved).1);
+        let effective = |value: &Value| {
+            serde_json::from_value::<crate::store::SettingsStore>(value.clone())
+                .unwrap()
+                .to_recording_settings()
+        };
+        let merged = effective(&saved);
+        assert_eq!(merged.ignored_windows, ["Notes", "Shared", "Payroll"]);
+        assert_eq!(merged.ignored_urls.len(), 2);
+        assert_eq!(json!(merged.ignored_urls)[1]["domain"], "hr.example");
+
+        // A personal reset cannot opt out of organization exclusions.
+        saved["ignoredWindows"] = json!([]);
+        saved["ignoredUrls"] = json!([]);
+        assert_eq!(effective(&saved).ignored_windows, ["Payroll", "Shared"]);
+        assert_eq!(effective(&saved).ignored_urls.len(), 2);
+        saved["ignoredWindows"] = json!(["Calendar"]);
+        saved["ignoredUrls"] = json!(["other.example"]);
+        let (removed, changed) = reconcile(&HashMap::new(), &saved);
+        assert!(changed);
+        assert_eq!(effective(&removed).ignored_windows, ["Calendar"]);
+        assert_eq!(
+            json!(effective(&removed).ignored_urls),
+            json!(["other.example"])
+        );
+    }
+
+    #[test]
     fn invalid_values_are_ignored_and_pii_hierarchy_remains_coherent() {
         let (next, _) = reconcile(
             &policy(json!({
@@ -965,7 +1062,10 @@ mod tests {
         assert_eq!(next["asyncPiiRedaction"], false);
         assert_eq!(next["asyncImagePiiRedaction"], false);
         assert_eq!(next["piiRedactionLabels"], json!(["email", "secret"]));
-        assert_eq!(next["ignoredUrls"][1]["domain"], "private.example.com");
+        assert_eq!(
+            next[MANAGED_SETTINGS]["ignoredUrls"][1]["domain"],
+            "private.example.com"
+        );
         let (enabled, _) = reconcile(&policy(json!({"asyncPiiRedaction": "true"})), &json!({}));
         assert_eq!(enabled["usePiiRemoval"], true);
     }

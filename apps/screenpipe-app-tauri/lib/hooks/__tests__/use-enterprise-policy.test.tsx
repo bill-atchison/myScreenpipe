@@ -400,6 +400,19 @@ describe("enterprise policy runtime manual activation", () => {
     );
   });
 
+  it("locks background search off without stopping ongoing recording", async () => {
+    mocks.commands.getEnterpriseLicenseKey.mockResolvedValue(KEY);
+    mockEnterpriseApi({
+      policy: { lockedSettings: { keepSearchAvailableAfterQuit: "false" } },
+    });
+
+    const { result } = await renderEnterprisePolicy();
+    await waitFor(() => expect(result.current.isEnterpriseAuthenticated).toBe(true));
+    expect(result.current.isSettingLocked("keepSearchAvailableAfterQuit")).toBe(true);
+    expect(result.current.getManagedValue("keepSearchAvailableAfterQuit")).toBe("false");
+    expect(mocks.commands.stopScreenpipe).not.toHaveBeenCalled();
+  });
+
   it("shows explicit startup enforcement while Rust owns the settings write", async () => {
     mocks.commands.getEnterpriseLicenseKey.mockResolvedValue(KEY);
     Object.assign(mocks.settings, { autoStartEnabled: false });
@@ -701,6 +714,58 @@ describe("enterprise policy runtime manual activation", () => {
     ]);
   });
 
+  it("recovers a verified account after a temporary native heartbeat failure", async () => {
+    vi.useFakeTimers();
+    Object.assign(mocks.settings, { user: { token: "account-token" } });
+    mockEnterpriseApi({});
+    mocks.commands.setEnterpriseRecordingAuthorized.mockResolvedValueOnce({
+      status: "error",
+      error: "enterprise heartbeat is unavailable: heartbeat HTTP 503",
+    } as never);
+
+    const { result } = await renderEnterprisePolicy();
+    expect(result.current.isEnterpriseAuthenticated).toBe(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(FIRST_RETRY_DELAY_MS + 1); });
+    expect(result.current.isEnterpriseAuthenticated).toBe(true);
+    expect(mocks.commands.setEnterpriseRecordingAuthorized.mock.calls).toEqual([
+      [true, "account", "account-token"],
+      [true, "account", "account-token"],
+    ]);
+  });
+
+  it("lets a verified employee recheck enrollment using the same account", async () => {
+    Object.assign(mocks.settings, { user: { token: "account-token" } });
+    mockEnterpriseApi({});
+    mocks.commands.setEnterpriseRecordingAuthorized.mockResolvedValueOnce({
+      status: "error",
+      error: "enterprise enrollment was rejected",
+    } as never);
+
+    const { result } = await renderEnterprisePolicy();
+    expect(result.current.isEnterpriseAuthenticated).toBe(false);
+    expect(result.current.retryRecordingAuthorization).toBeTypeOf("function");
+    await act(async () => { await result.current.retryRecordingAuthorization?.(); });
+    expect(result.current.isEnterpriseAuthenticated).toBe(true);
+    expect(result.current.retryRecordingAuthorization).toBeNull();
+  });
+
+  it("keeps trying the signed-in account when a manual retry also times out", async () => {
+    vi.useFakeTimers();
+    mocks.settings.user = { token: "account-token" };
+    mockEnterpriseApi({ policyStatus: 503 });
+    const { result, unmount } = await renderEnterprisePolicy();
+    expect(result.current.retryRecordingAuthorization).toBeTypeOf("function");
+    await act(async () => { await result.current.retryRecordingAuthorization?.(); });
+    expect(result.current.isEnterpriseAuthenticated).toBe(false);
+
+    mockEnterpriseApi({});
+    await act(async () => { await vi.advanceTimersByTimeAsync(FIRST_RETRY_DELAY_MS + 1); });
+    expect(result.current.isEnterpriseAuthenticated).toBe(true);
+    expect(mocks.commands.setEnterpriseRecordingAuthorized)
+      .toHaveBeenCalledWith(true, "account", "account-token");
+    unmount();
+  });
+
   it("does not retry a native seat rejection", async () => {
     Object.assign(mocks.settings, { user: { token: "account-token" } });
     mockEnterpriseApi({});
@@ -730,6 +795,19 @@ describe("enterprise policy runtime manual activation", () => {
       null,
       null,
     );
+  });
+
+  it("keeps personal exclusions editable while allowlists stay locked", async () => {
+    mockEnterpriseApi({ policy: { lockedSettings: {
+      ignoredWindows: ["Payroll"], ignoredUrls: ["hr.example"], includedWindows: ["Browser"],
+    } } });
+    const { result } = await renderEnterprisePolicy();
+    await act(async () => { await result.current.submitLicenseKey(KEY); });
+    await waitFor(() => expect(result.current.isSettingLocked("includedWindows")).toBe(true));
+    for (const key of ["ignoredWindows", "ignoredUrls"]) {
+      expect(result.current.isSettingLocked(key)).toBe(false);
+      expect(result.current.isSectionHidden(key)).toBe(false);
+    }
   });
 
   it("leaves managed recording writes and restarts to the native process", async () => {
@@ -1136,6 +1214,29 @@ describe("enterprise policy runtime manual activation", () => {
     await waitFor(() => expect(result.current.authenticationState).toBe("license_key"));
     expect(result.current.authenticationError).toContain("could not verify enterprise access");
   });
+
+  it.each(["account", "license_key"] as const)(
+    "recovers a saved %s after the outage outlasts the fast retries",
+    async (type) => {
+      vi.useFakeTimers();
+      const credential = type === "account" ? "account-token" : KEY;
+      if (type === "account") mocks.settings.user = { token: credential };
+      else mocks.commands.getEnterpriseLicenseKey.mockResolvedValue(KEY);
+      mockEnterpriseApi({ policyStatus: 503 });
+      const { result, unmount } = await renderEnterprisePolicy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_001); });
+      expect(result.current.isEnterpriseAuthenticated).toBe(false);
+      expect(mocks.commands.setEnterpriseRecordingAuthorized)
+        .not.toHaveBeenCalledWith(true, type, credential);
+
+      mockEnterpriseApi({});
+      await act(async () => { await vi.advanceTimersByTimeAsync(300_000); });
+      expect(result.current.isEnterpriseAuthenticated).toBe(true);
+      expect(mocks.commands.setEnterpriseRecordingAuthorized)
+        .toHaveBeenCalledWith(true, type, credential);
+      unmount();
+    },
+  );
 
   it("retries the initial check in the background and clears the prompt when the control plane answers", async () => {
     vi.useFakeTimers();

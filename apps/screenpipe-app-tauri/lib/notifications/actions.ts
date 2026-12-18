@@ -8,6 +8,8 @@ import { commands } from "@/lib/utils/tauri";
 import { localFetch, isLocalApiUrl } from "@/lib/api";
 import { showChatWithPrefill } from "@/lib/chat-utils";
 
+const RECORDING_CONTROLS_URL = "screenpipe://recording-controls";
+
 export const CALENDAR_CONNECTIONS_URL = "screenpipe://calendar-connections";
 
 const GENERIC_DEEPLINK_MOUNT_DELAY_MS = 150;
@@ -52,6 +54,13 @@ export interface NotificationAction {
   method?: string;
   body?: Record<string, unknown>;
   screen_detail?: Record<string, unknown>;
+  overlappingMeetings?: Array<{
+    title: string;
+    detail: string;
+    action?: NotificationAction | null;
+  }>;
+  /** Set by reminder delivery when both modes are offered and the user wants to remember. */
+  remember_meeting_join_choice?: boolean;
   toast?: string;
   open_in_chat?: boolean;
 }
@@ -150,6 +159,12 @@ export async function routeNotificationDeeplink(
   const emitEvent = deps.emitEvent ?? emit;
   const sleepMs = deps.sleepMs ?? sleep;
 
+  if (url === RECORDING_CONTROLS_URL) {
+    const shown = await showWindowActivated({ Home: { page: "home&recordingControls=1" } });
+    if (shown?.status === "error") throw new Error("Could not open recording controls");
+    return;
+  }
+
   if (url === CALENDAR_CONNECTIONS_URL) {
     const shown = await showWindowActivated(windowForDeeplink(url));
     if (shown?.status === "error") throw new Error("Could not open calendar connections");
@@ -209,6 +224,7 @@ export interface ExecuteActionContext {
   /** Fallback target for a "source" action that omits its own url. */
   sourceUrl?: string;
   onScreenDetailError?: () => void;
+  onMeetingOpened?: () => Promise<void>;
 }
 
 /**
@@ -375,6 +391,7 @@ export async function executeNotificationAction(
       if (action.url) {
         const { open } = await import("@tauri-apps/plugin-shell");
         await open(action.url);
+        await ctx.onMeetingOpened?.();
       }
       const deeplink = action.deeplink_url || action.deeplinkUrl;
       if (typeof deeplink === "string" && deeplink.startsWith("screenpipe://")) {

@@ -10,6 +10,7 @@ use screenpipe_audio::transcription::deepgram::DeepgramTranscriptionConfig;
 use screenpipe_audio::transcription::VocabularyEntry;
 use screenpipe_audio::vad::VadEngineEnum;
 use screenpipe_config::{ChannelConfig, DbConfig, DomainRule, SemanticContextMode, UrlRule};
+use screenpipe_core::pii_removal::PiiRemovalScope;
 use screenpipe_core::Language;
 use screenpipe_screen::PipelineMetrics;
 use std::path::PathBuf;
@@ -57,6 +58,7 @@ pub struct RecordingConfig {
     /// still read saved history directly from the database.
     pub disable_timeline: bool,
     pub use_pii_removal: bool,
+    pub pii_removal_scope: PiiRemovalScope,
     /// Async text PII redaction: runs the background reconciliation
     /// worker over OCR / transcripts / accessibility / ui_events and
     /// overwrites the source columns with the redacted text. Off by
@@ -75,7 +77,7 @@ pub struct RecordingConfig {
     /// downloads ~108 MB from huggingface.co/screenpipe/pii-image-redactor.
     pub async_image_pii_redaction: bool,
     /// "local" or "tinfoil" — flips both async-PII workers between
-    /// on-device ONNX and the screenpipe-hosted Tinfoil enclave.
+    /// on-device ONNX and the screenpipe-hosted Nitro enclave.
     /// One toggle covers both modalities; the user-facing UI is a
     /// single radio under the AI PII removal switch.
     pub pii_backend: String,
@@ -93,7 +95,7 @@ pub struct RecordingConfig {
     /// (`[PERSON_1a2b3c4d5e6f]`) instead of static `[PERSON]` tags.
     /// Mirrors the `piiRedactionPseudonyms` setting; consumed when
     /// building the text worker pipeline (issue #4206). Newly-redacted
-    /// rows only; ignored for the Tinfoil backend. Off by default.
+    /// rows only; ignored for the Nitro backend. Off by default.
     pub pii_redaction_pseudonyms: bool,
     /// Filter music-dominant audio before transcription using spectral analysis
     pub filter_music: bool,
@@ -326,6 +328,7 @@ impl RecordingConfig {
             snippet_ai_model: settings.snippet_ai_model.clone(),
             disable_timeline: settings.timeline_cache_disabled(),
             use_pii_removal: settings.use_pii_removal,
+            pii_removal_scope: settings.use_pii_removal.into(),
             async_pii_redaction: settings.async_pii_redaction,
             require_pii_completion: settings.require_pii_completion,
             redact_agent_session_secrets: settings.redact_agent_session_secrets,
@@ -496,6 +499,7 @@ impl RecordingConfig {
             .unwrap_or(defaults.capture_on_clipboard);
         crate::ui_recorder::UiRecorderConfig {
             enabled: true,
+            pii_removal_scope: self.pii_removal_scope,
             enable_tree_walker: true,
             record_input_events: true,
             excluded_windows: self.ignored_windows.clone(),
@@ -559,7 +563,7 @@ impl RecordingConfig {
             .screenpipe_aec_enabled(self.screenpipe_aec_enabled)
             .deepgram_config(self.deepgram_config.clone())
             .output_path(output_path)
-            .use_pii_removal(self.use_pii_removal)
+            .pii_removal_scope(self.pii_removal_scope)
             .filter_music(self.filter_music)
             .transcription_mode(self.transcription_mode.clone())
             .audio_capture_mode(self.audio_capture_mode.clone())
@@ -583,7 +587,7 @@ impl RecordingConfig {
             ignored_urls: self.ignored_urls.clone(),
             included_urls: self.included_urls.clone(),
             vision_metrics,
-            use_pii_removal: self.use_pii_removal,
+            pii_removal_scope: self.pii_removal_scope,
             monitor_ids: self.monitor_ids.clone(),
             use_all_monitors: self.use_all_monitors,
             ignore_incognito_windows: self.ignore_incognito_windows,

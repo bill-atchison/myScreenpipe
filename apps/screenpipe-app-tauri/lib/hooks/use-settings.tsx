@@ -38,6 +38,7 @@ import type {
 import { type FontSize, applyFontSize } from "@/lib/utils/font-size";
 import {
 	applyManagedOverrides,
+	isAdditiveExclusion,
 	type ManagedSettingValue,
 } from "./managed-settings";
 import {
@@ -267,18 +268,11 @@ export interface ChatConversation {
 	 *  Absent on files written before CAS landed — treated as 0, which makes
 	 *  legacy writers merge rather than clobber. */
 	rev?: number;
-	/** Last URL the agent navigated the embedded browser sidebar to.
-	 *  Drives the right-side `<BrowserSidebar />` panel: when the user
-	 *  re-opens this conversation the panel restores to this URL.
-	 *  Cleared (set to undefined) when the user closes the sidebar. */
+	/** Legacy browser panel state retained for saved-conversation compatibility. */
 	browserState?: {
 		url: string;
 		updatedAt: number;
-		/** User-chosen panel width in CSS pixels. Defaults to 480 if unset.
-		 *  Persisted so re-opening the chat restores the same layout. */
 		width?: number;
-		/** User has hidden the panel (still has a saved URL — a small
-		 *  "re-open" button is shown in the chat header). */
 		collapsed?: boolean;
 	};
 	/** Title source priority: user > ai > fallback. Used to prevent
@@ -307,7 +301,6 @@ export type Settings = SettingsStore & {
 	/** One-time local workflow processing choice when opening the cloud view. */
 	cloudWorkflowProcessingPromptSeen?: boolean;
 	workflowSharingPromptSeen?: Record<string, string>;
-	workflowSharing?: { accountId: string; epoch: string; enabledAt: number; priorBackend: "local" | "tinfoil" } | null;
 	/** Enable account data sync for this device. Default false. */
 	dataSyncEnabled?: boolean;
 	/** Friendly name used to partition this device's synced data. */
@@ -496,6 +489,9 @@ export type Settings = SettingsStore & {
 		/** Pipe names that still notify while snoozed / in quiet hours (Slack-VIP
 		 *  pattern). A hard master-off still silences them. */
 		allowDuringPause?: string[];
+		recordingPauseReminders?: boolean;
+		recordingPauseMinutes?: 30 | 60 | 120 | 240;
+		recordingPauseDelivery?: "automatic" | "floating" | "system" | "tray";
 		captureStalls: boolean;
 		appUpdates: boolean;
 		pipeNotifications: boolean;
@@ -510,6 +506,7 @@ export type Settings = SettingsStore & {
 		meetingReminders?: boolean;
 		/** Seconds before start, clamped to 1–1800 by the scheduler. Default 30. */
 		meetingReminderLeadSeconds?: number;
+		meetingJoinMode?: import("@/lib/notifications/meeting-join").MeetingJoinMode;
 		/** OS notification when a meeting starts but no audio frames arrive within 60s. Default true. */
 		audioCaptureStalled?: boolean;
 		/** In-app /notify when audio is captured but no live transcript arrives within 60s. Default true. */
@@ -561,11 +558,6 @@ export type Settings = SettingsStore & {
 	 */
 	listenOnLan?: boolean;
 	encryptStore?: boolean;
-	/** Global blanket permission: allow screenpipe to copy browser cookies
-	 *  into the owned browser so the agent can browse sites the user is
-	 *  logged into. Revocable from the owned-browser cookie menu.
-	 *  Undefined = not decided yet, false = disabled, true = enabled. */
-	browserCookieAccessGranted?: boolean;
 	/** Windows-only: when true, closing the Home window hides it to the system
 	 * tray (and removes it from the taskbar) instead of minimizing. The Rust
 	 * close handler in src-tauri/src/main.rs reads this directly. Default off. */
@@ -839,6 +831,7 @@ let DEFAULT_SETTINGS: Settings = {
 				subscription_plan: null,
 				entitlement: null,
 				enterprise_account: null,
+				recording_block_reason: null,
 			},
 			showScreenpipeShortcut: "Control+Super+S",
 			startRecordingShortcut: "Super+Alt+U",
@@ -1474,7 +1467,7 @@ function createSettingsStore() {
 			const managedValues = await activeManagedValues(settings);
 			if (managedValues) {
 				const managedChanged = Object.entries(managedValues).some(
-					([key, value]) => JSON.stringify(settings[key]) !== JSON.stringify(value)
+					([key, value]) => !isAdditiveExclusion(key) && JSON.stringify(settings[key]) !== JSON.stringify(value)
 				);
 				if (managedChanged) {
 					Object.assign(settings, applyManagedOverrides(settings, managedValues));
@@ -1506,9 +1499,6 @@ function createSettingsStore() {
 			const current = await get(false);
 			const managedValues = await activeManagedValues(current);
 			if (!isCurrent()) return;
-			if (current.workflowSharing && value.workflowSharing !== null && value.piiBackend !== undefined && value.piiBackend !== "tinfoil") {
-				throw new Error("Turn off Workflows sharing before changing cloud redaction.");
-			}
 			let newSettings = { ...current, ...value } as Settings;
 			if ("user" in value) {
 				// On logout / Pro→non-Pro transition, clear the V2 marker so a future
@@ -1664,14 +1654,6 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 				// fallback so every window talks to the server that actually started.
 				await refreshApiConfig();
 
-				// Hydrate Rust's owned-browser runtime cache from persisted settings.
-				// This prevents the cookie-access prompt from reappearing after restart.
-				await commands
-					.setBrowserCookieAccessState(
-						loadedSettings.browserCookieAccessGranted === true,
-						loadedSettings.browserCookieAccessGranted === false,
-					)
-					.catch(() => {});
 			} catch (error) {
 				console.error("Failed to load settings:", error);
 				setLoadingError(error instanceof Error ? error.message : "Unknown error");
@@ -1961,10 +1943,6 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
 	const updateSettings = async (updates: Partial<Settings>, isCurrent = () => true) => {
 		if (!isCurrent()) return;
-		if (settingsRef.current.workflowSharing && updates.workflowSharing !== null &&
-			updates.piiBackend !== undefined && updates.piiBackend !== "tinfoil") {
-			throw new Error("Turn off Workflows sharing before changing cloud redaction.");
-		}
 		assertValidAiPresetUpdate(updates);
 		const updateGeneration = ++settingsUpdateGenerationRef.current;
 		const settingsBeforeUpdate = settingsRef.current;
@@ -2107,6 +2085,11 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 		};
 		try {
 			const requestStartedAt = Date.now();
+			let effectiveDeviceId = settingsRef.current.deviceId?.trim() || "";
+			if (!effectiveDeviceId && typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+				effectiveDeviceId = crypto.randomUUID();
+				settingsRef.current.deviceId = effectiveDeviceId;
+			}
 			const response = await fetch(
 				screenpipeWebUrl("/api/user", "https://screenpipe.com"),
 				{
@@ -2122,9 +2105,7 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 						token,
 						prefer_workspace: true,
 						...(verify ? { verify: true } : {}),
-						...(settingsRef.current.deviceId
-							? { device_id: settingsRef.current.deviceId }
-							: {}),
+						...(effectiveDeviceId ? { device_id: effectiveDeviceId } : {}),
 						...(options?.claimDevice ? { claim_device: true } : {}),
 					}),
 				},
@@ -2185,16 +2166,14 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 				);
 			}
 
-			// if user was not logged in, send posthog event and bridge identity
+			// if user was not logged in, send posthog event (syncPostHogIdentity in
+			// the settings effect bridges analyticsId -> clerk_id without aliasing
+			// onto raw email, which previously conflicted with Clerk web identity)
 			if (!settings.user?.id) {
 				posthog.capture("app_login", {
 					email: userData.email,
 				});
-				// Bridge app identity → website identity via email alias
-				// This merges the anonymous app profile with any website profile
-				// that used the same email during checkout
 				if (userData.email) {
-					posthog.alias(userData.email);
 					posthog.people?.set({
 						email: userData.email,
 						app_user_id: userData.id,

@@ -26,10 +26,7 @@ import {
   flushMcpTelemetry,
   initMcpTelemetry,
 } from "./telemetry";
-import {
-  createMcpQualifiedValueReporter,
-  resolveMcpClient,
-} from "./qualified-value";
+import { resolveMcpClient } from "./qualified-value";
 import { discoverTeamConfig } from "./team-config";
 import { teamFrameContent, teamFramePath } from "./team-frame";
 import { jpegImageContent } from "./frame-image";
@@ -41,6 +38,7 @@ import { WORKFLOW_TOOLS, readWorkflowTool, frameAutomationContent } from "./work
 import { PKG_VERSION } from "./version";
 import { BUNDLED_SKILLS_TOOL, readBundledSkills } from "./bundled-skills";
 import { formatForElementPurpose } from "./element-format";
+import { buildPipeMarkdown } from "./pipe-file";
 import { buildActivitySummaryResult } from "./activity-summary-tool";
 import {
   handleSearchSyncedContent,
@@ -1400,14 +1398,6 @@ async function callAPI(endpoint: string, options: RequestInit = {}): Promise<Res
   return response;
 }
 
-const qualifiedValue = createMcpQualifiedValueReporter((payload) =>
-  callAPI("/internal/telemetry/mcp-value", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  }),
-  currentMcpClient,
-);
-
 // Zone label for a timestamp's HH:MM slice. The server serializes timestamps in
 // its LOCAL timezone (e.g. "...T09:03:44+05:30"), so the HH:MM is already local —
 // derive the label from the string's own offset instead of hardcoding "UTC"
@@ -1513,14 +1503,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
         if (!schedule) throw new Error("schedule is required");
         const enabled = args.enabled !== false;
         const runNow = args.run_now !== false;
-
-        const fm: string[] = ["---", `schedule: ${schedule}`, `enabled: ${enabled}`];
-        if (Array.isArray(args.preset) && args.preset.length) {
-          fm.push(`preset: ${JSON.stringify(args.preset)}`);
-        }
-        if (args.history === true) fm.push("history: true");
-        fm.push("---", "", prompt, "");
-        const md = fm.join("\n");
+        const md = buildPipeMarkdown({
+          schedule,
+          enabled,
+          preset: args.preset,
+          history: args.history,
+          prompt,
+        });
 
         const dir = path.join(os.homedir(), ".screenpipe", "pipes", pipeName);
         fs.mkdirSync(dir, { recursive: true });
@@ -1570,7 +1559,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
 
       case "run-pipe": {
         const pipeName = String(args.name || "").trim();
-        if (!pipeName) throw new Error("name is required");
+        if (!/^[a-z0-9][a-z0-9-_]*$/i.test(pipeName)) {
+          throw new Error("invalid pipe name");
+        }
         const res = await callAPI(`/pipes/${encodeURIComponent(pipeName)}/run`, {
           method: "POST",
         });
@@ -1588,7 +1579,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
 
       case "pipe-logs": {
         const pipeName = String(args.name || "").trim();
-        if (!pipeName) throw new Error("name is required");
+        if (!/^[a-z0-9][a-z0-9-_]*$/i.test(pipeName)) {
+          throw new Error("invalid pipe name");
+        }
         const res = await callAPI(`/pipes/${encodeURIComponent(pipeName)}/logs`);
         const text = await res.text();
         const trimmed = text.length > 6000 ? `…${text.slice(-6000)}` : text;
@@ -1647,8 +1640,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
             ],
           };
         }
-
-        qualifiedValue.searchResult();
 
         const contentItems: Array<
           | { type: "text"; text: string }
@@ -1731,8 +1722,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
           };
         }
 
-        qualifiedValue.meetingResult();
-
         let meetingRefs: Awaited<ReturnType<typeof findMeetingScreenRefs>>[] | undefined;
         if (include_screen_refs === true) {
           meetingRefs = [];
@@ -1769,9 +1758,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
 
       case "activity-summary": {
         const result = await buildActivitySummaryResult(args, callAPI);
-        if (result.hasArtifact) {
-          qualifiedValue.artifactResult();
-        }
         return { content: [{ type: "text", text: result.text }] };
       }
 
@@ -1794,10 +1780,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
 
         const response = await callAPI(`/elements?${params.toString()}`);
         const text = (await response.text()).trim();
-
-        if (text.length && !text.startsWith("No elements")) {
-          qualifiedValue.searchResult();
-        }
 
         return {
           content: [
@@ -1827,7 +1809,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
         if (frame?.frame_id !== frameId || typeof frame.timestamp !== "string" || !Number.isFinite(Date.parse(frame.timestamp))) {
           throw new Error("Screenshot metadata did not identify the requested frame and timestamp.");
         }
-        qualifiedValue.searchResult();
         return {
           content: [
             { type: "text", text: `Frame ${frameId} at ${frame.timestamp}. Source: screenpipe://frame/${frameId}` },
@@ -1837,9 +1818,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
       }
 
       case "frame-context": {
-        const frameId = args.frame_id as number;
-        if (!frameId) {
-          return { content: [{ type: "text", text: "Error: frame_id is required" }] };
+        // The id becomes a path segment, so it must be a whole number.
+        const frameId = normalizePositiveInt(args.frame_id);
+        if (frameId === null) {
+          return { content: [{ type: "text", text: "Error: frame_id must be a positive integer." }] };
         }
 
         const response = await callAPI(`/frames/${frameId}/context${args.purpose === "automation" ? "?include_empty=true" : ""}`);
@@ -1847,10 +1829,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
         const data = await response.json();
         if (args.purpose === "automation") return frameAutomationContent(data, args);
         const lines = [`Frame ${data.frame_id} (source: ${data.text_source})`];
-
-        if (data.text || data.nodes?.length || data.urls?.length) {
-          qualifiedValue.searchResult();
-        }
 
         if (data.urls?.length) {
           lines.push("", "URLs:", ...data.urls.map((u: string) => `  ${u}`));
@@ -1910,9 +1888,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
           const sizeMb = data.file_size_bytes
             ? (data.file_size_bytes / (1024 * 1024)).toFixed(1)
             : null;
-          if ((data.frame_count ?? 0) > 0 || (data.audio_chunk_count ?? 0) > 0) {
-            qualifiedValue.artifactCreated();
-          }
           return {
             content: [
               {
@@ -1939,17 +1914,26 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
       }
 
       case "update-memory": {
-        if (args.delete && args.id) {
-          const response = await callAPI(`/memories/${args.id}`, { method: "DELETE" });
-            return { content: [{ type: "text", text: `Memory ${args.id} deleted.` }] };
+        // The id becomes a path segment, so it must be a whole number.
+        const memoryId = args.id === undefined ? undefined : normalizePositiveInt(args.id);
+        if (memoryId === null) {
+          return {
+            content: [
+              { type: "text", text: `Error: id must be a positive integer (received ${JSON.stringify(args.id)}).` },
+            ],
+          };
         }
-        if (args.id) {
+        if (args.delete && memoryId !== undefined) {
+          const response = await callAPI(`/memories/${memoryId}`, { method: "DELETE" });
+          return { content: [{ type: "text", text: `Memory ${memoryId} deleted.` }] };
+        }
+        if (memoryId !== undefined) {
           const body: Record<string, unknown> = {};
           if (args.content !== undefined) body.content = args.content;
           if (args.tags !== undefined) body.tags = args.tags;
           if (args.importance !== undefined) body.importance = args.importance;
           if (args.source_context !== undefined) body.source_context = args.source_context;
-          const response = await callAPI(`/memories/${args.id}`, {
+          const response = await callAPI(`/memories/${memoryId}`, {
             method: "PUT",
             body: JSON.stringify(body),
           });
@@ -2089,10 +2073,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
       }
 
       case "add-tags": {
-        const contentType = args.content_type as string;
-        const id = args.id as number;
+        // Both values become path segments: the type must be one of the two
+        // the engine routes and the id a whole number.
+        const contentType =
+          args.content_type === "vision" || args.content_type === "audio" ? args.content_type : null;
+        const id = normalizePositiveInt(args.id);
         const tags = args.tags as string[];
-        if (!contentType || !id || !tags) {
+        if (!contentType || id === null || !tags) {
           return { content: [{ type: "text", text: "Error: content_type, id, and tags are required" }] };
         }
         const response = await callAPI(`/tags/${contentType}/${id}`, {
@@ -2124,8 +2111,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
       }
 
       case "list-unnamed-speakers": {
-        const limit = (args.limit as number) || 10;
-        const offset = (args.offset as number) || 0;
+        const limit = normalizePositiveInt(args.limit) ?? 10;
+        const offset = normalizeNonNegativeInt(args.offset) ?? 0;
         const response = await callAPI(`/speakers/unnamed?limit=${limit}&offset=${offset}`);
         const speakers = await response.json();
         if (!Array.isArray(speakers) || speakers.length === 0) {
@@ -2251,19 +2238,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
           }
         }
 
-        if (meeting && Object.keys(meeting).length > 0) {
-          qualifiedValue.meetingResult();
-        }
-
         return {
           content: [{ type: "text", text }],
         };
       }
 
       case "update-meeting": {
-        const meetingId = args.id as number;
-        if (!meetingId) {
-          return { content: [{ type: "text", text: "Error: id is required" }] };
+        const meetingId = normalizePositiveInt(args.id);
+        if (meetingId === null) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Error: id must be a positive integer (received ${JSON.stringify(args.id)}).`,
+              },
+            ],
+          };
         }
         // Build partial body — only forward fields the caller provided.
         const body: Record<string, unknown> = {};
@@ -2342,7 +2332,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
             ],
           };
         }
-        qualifiedValue.searchResult();
         const formatted = results.map((r) => {
           // Flat shape from search_with_text_positions: { app_name, frame_id,
           // timestamp, text, text_source, ... }. Truncate to keep responses
@@ -2376,9 +2365,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
         return await readWorkflowTool(name, args, callAPI);
 
       case "get-frame-elements": {
-        const frameId = args.frame_id as number;
-        if (!frameId) {
-          return { content: [{ type: "text", text: "Error: frame_id is required" }] };
+        // The id becomes a path segment, so it must be a whole number.
+        const frameId = normalizePositiveInt(args.frame_id);
+        if (frameId === null) {
+          return { content: [{ type: "text", text: "Error: frame_id must be a positive integer." }] };
         }
         // Compact outline (text/plain): drops structural noise, dedups repeated
         // rows, caps the body. Also avoids the old bug here that parsed the
@@ -2387,9 +2377,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => observeCall(r
         const format = formatForElementPurpose(args.purpose);
         const response = await callAPI(`/frames/${frameId}/elements?format=${format}`);
         const text = (await response.text()).trim();
-        if (text.length && !text.startsWith("No elements")) {
-          qualifiedValue.searchResult();
-        }
         return {
           content: [
             {

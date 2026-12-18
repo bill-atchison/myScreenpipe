@@ -775,12 +775,19 @@
   InitPluginsDir
 
   DetailPrint "Stopping screenpipe processes..."
-  nsExec::ExecToLog 'taskkill /F /T /IM screenpipe.exe'
+  ; Disable WOW64 FS redirection so taskkill resolves to the real 64-bit System32
+  ; and can inspect/terminate 64-bit process trees.
+  ; Resolve taskkill by absolute path, like the PowerShell calls below. A bare
+  ; name is searched in the installer's own directory before System32, so a
+  ; same-named binary dropped next to the installer would run in its place.
+  ${DisableX64FSRedirection}
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM screenpipe.exe'
   Pop $0
   DetailPrint "taskkill screenpipe.exe: $0"
-  nsExec::ExecToLog 'taskkill /F /T /IM screenpipe-app.exe'
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM screenpipe-app.exe'
   Pop $0
   DetailPrint "taskkill screenpipe-app.exe: $0"
+  ${EnableX64FSRedirection}
 
   ; Stop any remaining process running from this install directory, including
   ; the bundled Bun sidecar. Use CIM ExecutablePath instead of Get-Process.Path:
@@ -937,6 +944,15 @@
   !ifdef SCREENPIPE_PERSISTENT_INSTALLER
     DetailPrint "Stopping the Screenpipe persistence supervisor before installation..."
     !insertmacro _SP_StopPersistenceService
+  !else
+    !ifdef SCREENPIPE_CUSTOM_ENTERPRISE_INSTALLER
+      ${If} $InstallScope == "all"
+      ${AndIf} $ExplicitAllUsers = 1
+        ; Fresh enrollment is a no-op here; an explicit repair/enrollment of an
+        ; already owned machine copy must release the packaged helper first.
+        !insertmacro _SP_StopPersistenceService
+      ${EndIf}
+    !endif
   !endif
 
   !insertmacro _SP_KillProcesses
@@ -976,6 +992,21 @@
       Abort "persistence service installation failed"
     ${EndIf}
     CreateShortcut "$SMPROGRAMS\Remove Screenpipe Enterprise Persistence.lnk" "$INSTDIR\remove-screenpipe-persistence.exe"
+  !else
+    !ifdef SCREENPIPE_CUSTOM_ENTERPRISE_INSTALLER
+      ; Only an explicit all-users choice enrolls the ordinary package in
+      ; protected machine servicing. Detecting an old HKLM install is not consent.
+      ${If} $InstallScope == "all"
+      ${AndIf} $ExplicitAllUsers = 1
+        DetailPrint "Registering protected Screenpipe machine updates..."
+        nsExec::ExecToLog /TIMEOUT=30000 '"$INSTDIR\screenpipe-persistence-supervisor.exe" install-machine-update'
+        Pop $0
+        ${If} $0 != 0
+          MessageBox MB_OK|MB_ICONSTOP "Setup could not register protected machine updates (exit $0)." /SD IDOK
+          Abort "machine update registration failed"
+        ${EndIf}
+      ${EndIf}
+    !endif
   !endif
 !macroend
 
@@ -990,6 +1021,22 @@
         Abort "persistence service removal failed"
       ${EndIf}
     ${EndIf}
+  !else
+    !ifdef SCREENPIPE_CUSTOM_ENTERPRISE_INSTALLER
+      ReadEnvStr $2 "ProgramData"
+      ${If} ${FileExists} "$INSTDIR\screenpipe-persistence-supervisor.exe"
+      ${AndIf} ${FileExists} "$2\screenpipe\persistence\machine-update-enabled"
+      ${AndIf} $InstalledMainBinaryName == "${MAINBINARYNAME}.exe"
+        ; The helper performs the protected, Unicode-safe exact owner/path
+        ; comparison before touching the service or marker.
+        nsExec::ExecToLog /TIMEOUT=30000 '"$INSTDIR\screenpipe-persistence-supervisor.exe" remove'
+        Pop $0
+        ${If} $0 != 0
+          MessageBox MB_OK|MB_ICONSTOP "Uninstall could not remove protected machine updates (exit $0)." /SD IDOK
+          Abort "machine update removal failed"
+          ${EndIf}
+      ${EndIf}
+    !endif
   !endif
   !insertmacro _SP_KillProcesses
 !macroend

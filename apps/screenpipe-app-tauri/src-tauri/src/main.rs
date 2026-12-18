@@ -63,12 +63,13 @@ mod chatgpt_oauth;
 mod coding_workspace;
 #[allow(deprecated)]
 mod commands;
-mod data_sync;
 mod db_recovery_notifications;
 mod db_relaunch;
 mod db_self_heal;
 mod deep_link;
 mod dev_isolation;
+#[cfg(feature = "enterprise-support")]
+mod desktop_log_export;
 mod diagnostic_logs;
 mod disk_usage;
 mod storage_migration;
@@ -109,15 +110,8 @@ mod meeting_live_notes;
 mod meeting_stall_notifications;
 mod oauth;
 mod overlay_health;
-mod owned_browser;
-mod owned_browser_transport;
-// Cross-platform shape: macOS reads Arc/Chrome/Brave/Edge cookies and
-// injects via WKHTTPCookieStore; other platforms compile to a stub
-// `cookies_for_host` that returns empty until Windows (DPAPI + AES-256-
-// GCM + WebView2) and Linux (libsecret + webkit2gtk) readers land.
 mod engine_events;
 mod monitor_events;
-mod owned_browser_cookies;
 mod permissions;
 mod personal;
 mod pi;
@@ -990,15 +984,18 @@ async fn main() {
         default_hook(info);
     }));
 
-    // Set permanent OLLAMA_ORIGINS env var on Windows if not present
+    // Set permanent OLLAMA_ORIGINS env var on Windows to local desktop origins if not present or wildcard
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
+        const DESIRED_OLLAMA_ORIGINS: &str =
+            "http://tauri.localhost,https://tauri.localhost,tauri://localhost,http://localhost:1420";
 
-        if env::var("OLLAMA_ORIGINS").is_err() {
+        let current = env::var("OLLAMA_ORIGINS");
+        if current.is_err() || matches!(current.as_deref(), Ok("*")) {
             match std::process::Command::new("setx")
-                .args(&["OLLAMA_ORIGINS", "*"])
+                .args(&["OLLAMA_ORIGINS", DESIRED_OLLAMA_ORIGINS])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
             {
@@ -1009,7 +1006,7 @@ async fn main() {
                             String::from_utf8_lossy(&output.stderr)
                         );
                     } else {
-                        info!("permanently set OLLAMA_ORIGINS=* for user");
+                        info!("set OLLAMA_ORIGINS to desktop local origins for user");
                     }
                 }
                 Err(e) => {
@@ -1060,6 +1057,8 @@ async fn main() {
         is_starting_capture: Arc::new(AtomicBool::new(false)),
         last_spawn_epoch: Arc::new(AtomicU64::new(0)),
         wants_recording: Arc::new(AtomicBool::new(false)),
+        pause_reminder: Default::default(),
+        reminder_attempt: Default::default(),
         deferred_account_start: Default::default(),
         #[cfg(feature = "enterprise-support")]
         authorization_recovery: Default::default(),
@@ -1072,6 +1071,7 @@ async fn main() {
     let suggestions_state = suggestions::SuggestionsState::new();
     #[allow(clippy::single_match)]
     let app = tauri::Builder::default()
+        .register_uri_scheme_protocol("pause-reminder", recording::pause_reminder::panel::document)
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_http::init())
@@ -1484,11 +1484,12 @@ async fn main() {
                 .with_writer(std::io::stdout)
                 .with_filter(EnvFilter::new(LOG_FILTER));
 
-            // Initialize the tracing subscriber with both layers + optional Sentry layer
-            // The Sentry layer captures error!() and warn!() events (not just panics)
+            // Initialize local logging and the optional remote sinks.
             let registry = tracing_subscriber::registry()
                 .with(file_layer)
                 .with(console_layer);
+            #[cfg(feature = "enterprise-support")]
+            let registry = registry.with(desktop_log_export::layer());
 
             #[cfg(target_os = "macos")]
             let registry = registry.with(OsLogger::new("pe.screenpi", "app"));
@@ -2060,11 +2061,7 @@ async fn main() {
                 // `agent_event` with a per-run or stable continued session id.
                 let app_for_pipe = app_handle.clone();
                 let app_for_chat_destination = app_handle.clone();
-                // Separate clone for the owned-browser install path — the
-                // on_pipe_output closure below captures app_for_pipe by
-                // move, so we need a distinct handle that survives into
-                // the server thread.
-                let app_for_owned = app_handle.clone();
+                let app_for_server = app_handle.clone();
                 let pipe_agent_events =
                     crate::agent_event_emitter::PipeAgentEventEmitter::new(app_for_pipe);
                 let on_pipe_output: Option<screenpipe_core::pipes::OnPipeOutputLine> = Some(
@@ -2198,48 +2195,51 @@ async fn main() {
 
                             crate::recording::notify_audio_engine_fallback(&store_clone);
 
-                            let resumed_migration = match crate::storage_migration::resume_before_startup(
-                                &app_for_owned,
-                                &app_for_owned.state::<recording::RecordingState>(),
-                            ).await {
-                                Ok(resumed) => resumed,
-                                Err(error) => {
-                                    crate::health::set_boot_error(&error);
-                                    crate::health::set_recording_status(crate::health::RecordingStatus::Error);
-                                    is_starting_clone.store(false, std::sync::atomic::Ordering::SeqCst);
-                                    return;
+                            let resumed_migration = if capture_session::CaptureSession::wants_raw_only() {
+                                None
+                            } else {
+                                match crate::storage_migration::resume_before_startup(
+                                    &app_for_server,
+                                    &app_for_server.state::<recording::RecordingState>(),
+                                ).await {
+                                    Ok(resumed) => resumed,
+                                    Err(error) => {
+                                        crate::health::set_boot_error(&error);
+                                        crate::health::set_recording_status(crate::health::RecordingStatus::Error);
+                                        is_starting_clone.store(false, std::sync::atomic::Ordering::SeqCst);
+                                        return;
+                                    }
                                 }
                             };
 
                             info!("Starting server core + capture on dedicated runtime...");
 
-                            // Owned-browser: create the connect-side instance now so the
-                            // engine can register it in the BrowserRegistry on startup.
-                            // Webview build is async — kick it off in the background and
-                            // attach the handle once the WebviewWindow is ready. Until
-                            // then, /connections/browsers/owned-default/eval returns 503.
-                            //
-                            // `spawn_install_when_ready` survives tray-only mode by
-                            // listening for `window-focused` events instead of giving
-                            // up after a fixed budget.
-                            let owned_browser =
-                                screenpipe_connect::connections::browser::OwnedBrowser::default_instance();
-                            crate::owned_browser::spawn_install_when_ready(
-                                app_for_owned.clone(),
-                                config.data_dir.clone(),
-                                owned_browser.clone(),
-                            );
-
-                            // Phase 1: Start server core
+                            let raw_shutdown = crate::recording::start_raw_capture_before_database(
+                                &app_for_server,
+                                &config,
+                                &capture_arc,
+                                &wants_recording,
+                            )
+                            .await;
+                            if capture_session::CaptureSession::wants_raw_only() {
+                                info!("Raw-only capture active at startup; skipping SQLite server");
+                                crate::health::set_boot_phase("ready", None);
+                                is_starting_clone
+                                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                                drop(lifecycle_guard);
+                                if let Some(shutdown) = raw_shutdown {
+                                    let _ = shutdown.await;
+                                }
+                                return;
+                            }
                             let (runtime_lifetime, runtime_finished) = tokio::sync::oneshot::channel();
                             let server = match server_core::ServerCore::start(
                                 &config,
                                 on_pipe_output,
                                 chat_destination,
-                                Some(owned_browser),
                                 cloud_token_arc.clone(),
                                 history_access.clone(),
-                                app_for_owned.path().app_local_data_dir().ok().map(|dir| dir.join("workflows")),
+                                &app_for_server,
                                 runtime_lifetime,
                             )
                             .await
@@ -2249,12 +2249,19 @@ async fn main() {
                                     error!("Failed to start server core: {}", e);
                                     if let Some(resumed) = resumed_migration {
                                         let _ = crate::storage_migration::finish_startup(
-                                            &app_for_owned, resumed, Err(e.to_string()),
+                                            &app_for_server, resumed, Err(e.to_string()),
                                         ).await;
+                                    }
+                                    if let Some(shutdown) = raw_shutdown {
+                                        info!("Raw capture continues without the derived database");
+                                        is_starting_clone.store(false, std::sync::atomic::Ordering::SeqCst);
+                                        drop(lifecycle_guard);
+                                        let _ = shutdown.await;
+                                        return;
                                     }
                                     crate::db_relaunch::note_respawn_failure(&app_for_db_wedge, &e).await;
                                     if crate::port_conflict::is_error(&e, config.port) {
-                                        crate::port_conflict::show_reclaim_failed(&app_for_owned, config.port);
+                                        crate::port_conflict::show_reclaim_failed(&app_for_server, config.port);
                                     }
                                     is_starting_clone.store(false, std::sync::atomic::Ordering::SeqCst);
                                     return;
@@ -2280,11 +2287,16 @@ async fn main() {
                             // value from app launch. Hold the slot across
                             // check/start/assign so a racing stop_capture wins.
                             let mut capture_guard = capture_arc.lock().await;
+                            if capture_guard.as_ref().is_some_and(capture_session::CaptureSession::runs_without_database) {
+                                if let Some(capture) = capture_guard.take() {
+                                    capture.stop_with_reason("derived_database_ready").await;
+                                }
+                            }
                             let capture = if wants_recording
                                 .load(std::sync::atomic::Ordering::SeqCst)
                             {
                                 match capture_session::CaptureSession::start(
-                                    &app_for_owned, &server, &config, true,
+                                    &app_for_server, &server, &config, true,
                                 )
                                 .await
                                 {
@@ -2314,12 +2326,12 @@ async fn main() {
                             drop(capture_guard);
                             if let Some(resumed) = resumed_migration {
                                 if let Err(error) = crate::storage_migration::finish_startup(
-                                    &app_for_owned, resumed, Ok(()),
+                                    &app_for_server, resumed, Ok(()),
                                 ).await {
                                     error!("Could not finish migration startup: {error}");
                                 }
                             } else if let Err(error) = crate::storage_migration::finish_recording_recovery(
-                                &app_for_owned,
+                                &app_for_server,
                             ).await {
                                 error!("Could not finish recording recovery: {error}");
                             }
@@ -2414,12 +2426,14 @@ async fn main() {
 
             // Use persistent analytics_id for PostHog (consistent across frontend and backend)
             let unique_id = store.recording.analytics_id.clone();
+            let clerk_id = store.user.clerk_id.clone();
             let email = store.user.email.unwrap_or_default();
             let local_api = crate::recording::local_api_context_from_app(&app_handle);
 
             {
                 match start_analytics(
                     unique_id,
+                    clerk_id,
                     email,
                     posthog_api_key,
                     interval_hours,
@@ -2430,6 +2444,7 @@ async fn main() {
                 ) {
                     Ok(analytics_manager) => {
                         app.manage(analytics_manager);
+                        recording::pause_reminder::start_sampling(app.handle().clone());
                     }
                     Err(e) => {
                         error!("Failed to start analytics: {}", e);
@@ -2589,14 +2604,10 @@ async fn main() {
                 google_calendar::start_google_calendar_publisher(gcal_app_handle).await;
             });
 
-            // Enterprise telemetry sync (no-op stub on consumer builds).
-            // Runs forever in background; only takes effect on enterprise-
-            // telemetry builds with SCREENPIPE_ENTERPRISE_LICENSE_KEY env set.
+            // Unified cloud telemetry sync (Enterprise, Business Team, and
+            // opted-in Personal cloud workspaces). Runtime account and policy
+            // checks keep local-only personal installs off the network.
             let _enterprise_shutdown_tx = enterprise_sync::spawn(&app_handle);
-
-            // Account data sync. Runtime eligibility keeps customer-managed
-            // Enterprise accounts out while allowing Screenpipe's own org.
-            data_sync::spawn(&app_handle);
 
             // Personal mode uses authenticated support-log consent. Managed
             // mode uses the license-authenticated collector above.

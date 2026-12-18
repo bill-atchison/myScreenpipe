@@ -123,9 +123,10 @@ pub const SCREENPIPE_API_URL: &str = "https://api.screenpipe.com/v1";
 const PI_INSTALL_ARGS: [&str; 3] = ["install", "--force", "--ignore-scripts"];
 const CUSTOM_PROVIDER_USER_AGENT: &str = "screenpipe";
 const GEMINI_OPENAI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+const GEMINI_NATIVE_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_CLOUD_MAX_OUTPUT_TOKENS: u64 = 32_000;
 
-/// Apply compatibility settings required by OpenAI-compatible custom endpoints.
+/// Apply compatibility settings required by custom endpoints.
 ///
 /// The OpenAI JavaScript SDK identifies itself as `OpenAI/JS ...`. Some generic
 /// API gateways reject that user agent even though they implement the OpenAI
@@ -138,10 +139,13 @@ const DEFAULT_CLOUD_MAX_OUTPUT_TOKENS: u64 = 32_000;
 /// those bare origins; repair only those proven aliases instead of guessing that
 /// every custom provider uses `/v1`.
 ///
-/// Google's Gemini OpenAI-compatible endpoint rejects the optional `store`
-/// request field. Pi otherwise sends `store: false` for standard-compatible
-/// providers, so disable that capability on each Gemini model while preserving
-/// any other explicit compatibility overrides.
+/// Google's Gemini OpenAI-compatible endpoint returns `thought_signature` inside
+/// `tool_calls[].extra_content.google.thought_signature`, which Pi's
+/// `openai-completions` adapter drops on follow-up turns, causing HTTP 400
+/// (`missing a thought_signature in functionCall parts`) on every tool call.
+/// Route official Gemini presets through Pi's native `google-generative-ai`
+/// adapter against `https://generativelanguage.googleapis.com/v1beta`, which
+/// preserves thought signatures natively across multi-turn tool calls.
 pub fn apply_custom_provider_compat(provider: &mut serde_json::Value) {
     let normalized_base_url = provider
         .get("baseUrl")
@@ -175,34 +179,16 @@ pub fn apply_custom_provider_compat(provider: &mut serde_json::Value) {
         headers.insert("User-Agent".to_string(), json!(CUSTOM_PROVIDER_USER_AGENT));
     }
 
-    let is_gemini_openai = normalized_base_url
-        .as_deref()
-        .is_some_and(|base_url| base_url.eq_ignore_ascii_case(GEMINI_OPENAI_BASE_URL));
-    if !is_gemini_openai {
+    let is_gemini_endpoint = normalized_base_url.as_deref().is_some_and(|base_url| {
+        base_url.eq_ignore_ascii_case(GEMINI_OPENAI_BASE_URL)
+            || base_url.eq_ignore_ascii_case(GEMINI_NATIVE_BASE_URL)
+    });
+    if !is_gemini_endpoint {
         return;
     }
 
-    let Some(models) = provider_object
-        .get_mut("models")
-        .and_then(serde_json::Value::as_array_mut)
-    else {
-        return;
-    };
-    for model in models {
-        let Some(model_object) = model.as_object_mut() else {
-            continue;
-        };
-        let compat = model_object
-            .entry("compat".to_string())
-            .or_insert_with(|| json!({}));
-        if !compat.is_object() {
-            *compat = json!({});
-        }
-        compat
-            .as_object_mut()
-            .expect("custom provider model compat was initialized as an object")
-            .insert("supportsStore".to_string(), json!(false));
-    }
+    provider_object.insert("api".to_string(), json!("google-generative-ai"));
+    provider_object.insert("baseUrl".to_string(), json!(GEMINI_NATIVE_BASE_URL));
 }
 
 /// Windows creation flags for background agent spawns: CREATE_NO_WINDOW
@@ -1976,12 +1962,16 @@ impl PiExecutor {
         continue_session: bool,
         pipe_system_prompt: Option<&str>,
     ) -> Result<AgentOutput> {
+        let package_lease = try_read_managed_pi_package(Path::new(pi_path))?;
         super::pi_compaction::ensure_for_entrypoint(Path::new(pi_path))?;
         let PiPromptInput {
             user_prompt,
             system_prompt,
         } = prepare_pi_prompt_input(prompt, pipe_system_prompt)?;
         let mut cmd = build_async_command(pi_path)?;
+        if package_lease.is_some() {
+            cmd.kill_on_drop(true);
+        }
         cmd.current_dir(working_dir);
         apply_pi_isolation_env(&mut |k, v| {
             cmd.env(k, v);
@@ -2125,12 +2115,16 @@ impl PiExecutor {
         mcp_server_allowlist: Option<&[String]>,
         session_owner: Option<&str>,
     ) -> Result<AgentOutput> {
+        let package_lease = try_read_managed_pi_package(Path::new(pi_path))?;
         super::pi_compaction::ensure_for_entrypoint(Path::new(pi_path))?;
         let PiPromptInput {
             user_prompt,
             system_prompt,
         } = prepare_pi_prompt_input(prompt, pipe_system_prompt)?;
         let mut cmd = build_async_command(pi_path)?;
+        if package_lease.is_some() {
+            cmd.kill_on_drop(true);
+        }
         cmd.current_dir(working_dir);
         apply_pi_isolation_env(&mut |k, v| {
             cmd.env(k, v);
@@ -2197,12 +2191,8 @@ impl PiExecutor {
             cmd.env("SCREENPIPE_MCP_SERVER_ALLOWLIST", ids.join(","));
         }
 
-        // Tag this run's local API calls with the owning chat/session so the
-        // owned-browser sidebar can route navigations to the right chat (the
-        // bash shim reads SCREENPIPE_SESSION_ID and adds x-screenpipe-session;
-        // the navigate handler forwards it to the frontend). For pipes this is
-        // `pipe:<name>`, which never matches an open chat's conversationId, so a
-        // background pipe's browser stays out of whatever chat is on screen.
+        // Tag local API calls with the originating session. The bash shim
+        // reads SCREENPIPE_SESSION_ID and adds x-screenpipe-session.
         if let Some(owner) = session_owner {
             cmd.env("SCREENPIPE_SESSION_ID", owner);
             // Expose the bare pipe name for extensions (e.g. register-artifact)
@@ -2773,6 +2763,12 @@ impl AgentExecutor for PiExecutor {
             .ok_or_else(|| anyhow!("cannot determine home directory for Pi install"))?;
 
         std::fs::create_dir_all(&install_dir)?;
+        let _package_lease = try_lock_managed_pi_package(&install_dir, true)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Screenpipe's Pi installation is in use; retry after the active work finishes",
+            )
+        })?;
 
         // Log the exact command + bun version up front so a failed install is
         // reproducible from the log alone (and a bun that can't even run —
@@ -2797,7 +2793,9 @@ impl AgentExecutor for PiExecutor {
         let mut cmd = tokio_bun_command(&bun);
         // CREATE_NO_WINDOW only covers this Bun process. Lifecycle scripts can
         // launch new consoles, so disable them for this pinned managed install.
-        cmd.current_dir(&install_dir).args(PI_INSTALL_ARGS);
+        cmd.current_dir(&install_dir)
+            .args(PI_INSTALL_ARGS)
+            .kill_on_drop(true);
 
         #[cfg(windows)]
         {
@@ -4029,6 +4027,44 @@ fn pi_local_install_dir() -> Option<PathBuf> {
     Some(crate::paths::default_screenpipe_data_dir().join("pi-agent"))
 }
 
+/// Coordinate access to an existing managed Pi directory across Screenpipe processes.
+/// Hold the returned file for the full install or runtime operation. Leave the
+/// lock file in place so all callers continue locking the same file.
+pub fn try_lock_managed_pi_package(
+    install_dir: &Path,
+    exclusive: bool,
+) -> std::io::Result<Option<std::fs::File>> {
+    let lease = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(install_dir.join(".package.lock"))?;
+    let acquired = if exclusive {
+        lease.try_lock()
+    } else {
+        lease.try_lock_shared()
+    };
+    match acquired {
+        Ok(()) => Ok(Some(lease)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn try_read_managed_pi_package(entrypoint: &Path) -> Result<Option<std::fs::File>> {
+    let Some(install_dir) = pi_local_install_dir().filter(|dir| entrypoint.starts_with(dir)) else {
+        return Ok(None);
+    };
+    let lease = try_lock_managed_pi_package(&install_dir, false)?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "Screenpipe is updating Pi; retry after installation finishes",
+        )
+    })?;
+    Ok(Some(lease))
+}
+
 fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     if !paths.iter().any(|existing| existing == &path) {
         paths.push(path);
@@ -5194,6 +5230,39 @@ pub fn ensure_bash_available() -> Option<String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn managed_pi_package_leases_allow_readers_and_defer_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_reader = super::try_lock_managed_pi_package(dir.path(), false)
+            .unwrap()
+            .expect("first reader");
+        let second_reader = super::try_lock_managed_pi_package(dir.path(), false)
+            .unwrap()
+            .expect("second reader");
+        assert!(super::try_lock_managed_pi_package(dir.path(), true)
+            .unwrap()
+            .is_none());
+        drop(first_reader);
+        assert!(super::try_lock_managed_pi_package(dir.path(), true)
+            .unwrap()
+            .is_none());
+        drop(second_reader);
+
+        let installer = super::try_lock_managed_pi_package(dir.path(), true)
+            .unwrap()
+            .expect("installer after readers exit");
+        assert!(super::try_lock_managed_pi_package(dir.path(), true)
+            .unwrap()
+            .is_none());
+        assert!(super::try_lock_managed_pi_package(dir.path(), false)
+            .unwrap()
+            .is_none());
+        drop(installer);
+        assert!(super::try_lock_managed_pi_package(dir.path(), false)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
     fn enterprise_ai_accounting_headers_preserve_latency_and_reject_raw_identity() {
         let original = super::cloud_pipe_headers(None);
         assert_eq!(original["x-screenpipe-workload"], "pipe");
@@ -5664,7 +5733,12 @@ mod tests {
         assert!(skill.contains("Use the authenticated REST endpoint"));
         assert!(skill.contains("GET /frames/{frame_id}?fallback=false"));
         assert!(skill.contains("GET /frames/{frame_id}/context"));
-        assert!(!skill.contains("MCP"));
+        // The desktop Business connector is supported via the launching app;
+        // personal retrieval must not fall back to the old external MCP CLI.
+        assert!(
+            skill.contains("${SCREENPIPE_LOCAL_API_URL:-http://localhost:3030}/business-team/mcp")
+        );
+        assert!(!skill.contains("screenpipe-mcp"));
         assert!(skill.contains("| `frames` | `id`, `text_source`"));
         assert!(!skill.contains("| `ocr_text` |"));
         assert!(!skill.contains("| `accessibility` |"));
@@ -7473,26 +7547,29 @@ mod tests {
     }
 
     #[test]
-    fn custom_provider_compat_disables_store_for_gemini_openai_endpoint() {
-        let mut provider = json!({
-            "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai/",
-            "models": [
-                {
-                    "id": "gemini-3.1-flash-lite",
-                    "compat": {"maxTokensField": "max_tokens"}
-                },
-                {"id": "gemini-3.6-flash"}
-            ]
-        });
-        apply_custom_provider_compat(&mut provider);
+    fn custom_provider_compat_routes_gemini_to_native_google_api() {
+        for base_url in [
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "https://generativelanguage.googleapis.com/v1beta/",
+        ] {
+            let mut provider = json!({
+                "api": "openai-completions",
+                "baseUrl": base_url,
+                "models": [
+                    {"id": "gemini-3.8-flash"},
+                    {"id": "gemini-2.5-flash"}
+                ]
+            });
+            apply_custom_provider_compat(&mut provider);
 
-        assert_eq!(provider["models"][0]["compat"]["supportsStore"], false);
-        assert_eq!(
-            provider["models"][0]["compat"]["maxTokensField"],
-            "max_tokens"
-        );
-        assert_eq!(provider["models"][1]["compat"]["supportsStore"], false);
-        assert_eq!(provider["headers"]["User-Agent"], "screenpipe");
+            assert_eq!(provider["api"], "google-generative-ai");
+            assert_eq!(
+                provider["baseUrl"],
+                "https://generativelanguage.googleapis.com/v1beta"
+            );
+            assert_eq!(provider["headers"]["User-Agent"], "screenpipe");
+        }
     }
 
     #[test]

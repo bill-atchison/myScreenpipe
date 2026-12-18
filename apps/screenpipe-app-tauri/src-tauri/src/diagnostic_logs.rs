@@ -23,7 +23,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use sysinfo::{System, SystemExt};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::log_files::LogFile;
@@ -57,9 +57,11 @@ pub async fn collect_redacted(app: &AppHandle) -> Result<String, String> {
     let files = crate::log_files::get_log_files(app.clone())
         .await
         .unwrap_or_default();
+    let app_data: Vec<_> = app.path().app_data_dir().ok().into_iter().collect();
     redact_files_with_migration(
         &owned_log_files(files),
         Some(crate::db_relaunch::active_data_dir()),
+        &app_data,
     )
     .await
 }
@@ -77,7 +79,7 @@ pub(crate) async fn collect_redacted_from_dirs_at_root(
     root: std::path::PathBuf,
 ) -> Result<String, String> {
     let files = crate::log_files::collect_log_files(dirs).await;
-    redact_files_with_migration(&owned_log_files(files), Some(root)).await
+    redact_files_with_migration(&owned_log_files(files), Some(root), dirs).await
 }
 
 fn owned_log_files(files: Vec<LogFile>) -> Vec<LogFile> {
@@ -85,17 +87,24 @@ fn owned_log_files(files: Vec<LogFile>) -> Vec<LogFile> {
         .into_iter()
         .filter(|file| is_screenpipe_owned_log_name(&file.name))
         .collect();
-    // Keep the retained failure visible when newer rolling files fill the bundle.
+    let newest_app_log = files
+        .iter()
+        .filter(|file| {
+            file.name == "screenpipe-app.log" || is_dated_rolling_log(&file.name, "screenpipe-app.")
+        })
+        .max_by_key(|file| file.modified_at)
+        .map(|file| file.path.clone());
+    // Keep the latest app log in the bounded bundle alongside the retained
+    // recovery failure; the uploader's startup diagnostics live there.
     files.sort_by_key(|file| {
-        if is_enterprise_recovery_log(&file.name) {
+        if newest_app_log.as_deref() == Some(file.path.as_str()) {
             0
-        } else if matches!(
-            file.name.as_str(),
-            "enterprise-sync-error.log" | "enterprise-screenshot-delivery.log"
-        ) {
+        } else if is_enterprise_recovery_log(&file.name) {
             1
-        } else {
+        } else if file.name == "enterprise-sync-error.log" {
             2
+        } else {
+            3
         }
     });
     files
@@ -111,7 +120,6 @@ fn is_screenpipe_owned_log_name(name: &str) -> bool {
             name,
             "screenpipe.log"
                 | "enterprise-sync-error.log"
-                | "enterprise-screenshot-delivery.log"
                 | "screenpipe-app.log"
                 | "recover.import.log"
                 | "recover.stderr.log"
@@ -171,12 +179,13 @@ fn is_dated_rolling_log(name: &str, prefix: &str) -> bool {
 
 #[cfg(test)]
 async fn redact_files(files: &[LogFile]) -> Result<String, String> {
-    redact_files_with_migration(files, None).await
+    redact_files_with_migration(files, None, &[]).await
 }
 
 async fn redact_files_with_migration(
     files: &[LogFile],
     data_root: Option<std::path::PathBuf>,
+    _log_dirs: &[std::path::PathBuf],
 ) -> Result<String, String> {
     // Persistent evidence goes first so rolling logs cannot displace it at the
     // existing redacted-bundle boundary. Reuse the manual support reader and
@@ -190,10 +199,14 @@ async fn redact_files_with_migration(
             let inventory_root = root.clone();
             // This request-only scan is independent of the engine, DB and
             // local HTTP API, and never occupies an async recording worker.
-            let inventory =
-                tokio::task::spawn_blocking(move || storage::collect(&inventory_root, days))
-                    .await
-                    .map_err(|error| format!("storage support inventory failed: {error}"))?;
+            let scan = tokio::task::spawn_blocking(move || storage::collect(&inventory_root, days));
+            // A filesystem call can outlast the scan's cooperative budget.
+            // Keep the requested logs available even when the disk is stalled.
+            let inventory = match tokio::time::timeout(Duration::from_secs(3), scan).await {
+                Ok(Ok(report)) => serde_json::json!(report),
+                Ok(Err(_)) => serde_json::json!({"complete": false, "reason": "inventory_failed"}),
+                Err(_) => serde_json::json!({"complete": false, "reason": "inventory_timed_out"}),
+            };
             let inventory = serde_json::to_string_pretty(&serde_json::json!({
                 "filesystem": inventory, "saved_recording_settings": settings
             }))
@@ -205,6 +218,28 @@ async fn redact_files_with_migration(
         }
         None => String::new(),
     };
+    #[cfg(feature = "enterprise-support")]
+    {
+        use crate::enterprise::sync::screenshot_delivery::support_diagnostic;
+        use std::fmt::Write as _;
+        for dir in _log_dirs.iter().collect::<std::collections::BTreeSet<_>>() {
+            match support_diagnostic(dir) {
+                Ok(Some(report)) => {
+                    let _ = writeln!(raw, "=== Screenshot delivery diagnostics ===\n{report}");
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = writeln!(raw, "Screenshot delivery diagnostics unavailable: {error}");
+                }
+            }
+        }
+    }
+    if let Some(spool_diag) = screenpipe_core::raw_capture_ledger::ui_event_spool_diagnostic() {
+        use std::fmt::Write as _;
+        if let Ok(encoded) = serde_json::to_string(&spool_diag) {
+            let _ = writeln!(raw, "=== Raw UI event spool diagnostics ===\n{encoded}");
+        }
+    }
     raw.push_str(&build_bundle(files).await);
     let redacted = tokio::time::timeout(
         REDACTION_TIMEOUT,
@@ -608,10 +643,18 @@ mod tests {
         tokio::fs::write(
             root.path().join("screenpipe.2026-11-05.1.log"),
             format!("{emitted}\npassword=hunter2\n"),
-        ).await.unwrap();
-        tokio::fs::write(root.path().join("screenpipe.2026-11-05.log"), "INFO recorder restarted\n")
-            .await.unwrap();
-        let report = collect_redacted_from_dirs(&[root.path().to_path_buf()]).await.unwrap();
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            root.path().join("screenpipe.2026-11-05.log"),
+            "INFO recorder restarted\n",
+        )
+        .await
+        .unwrap();
+        let report = collect_redacted_from_dirs(&[root.path().to_path_buf()])
+            .await
+            .unwrap();
         assert!(report.contains("window-filtered screenshot withheld"));
         assert!(report.contains("window privacy policy changed during capture"));
         assert!(report.contains("monitor_id=2"));
@@ -702,8 +745,14 @@ mod tests {
     #[tokio::test]
     async fn recording_stop_failure_keeps_trigger_cause_and_outcome_in_support_bundle() {
         let root = tempfile::tempdir().unwrap();
-        crate::capture_session::record_stop_failure(root.path(), "update", &["vision_stop_timeout".into()]);
-        let report = collect_redacted_from_dirs(&[root.path().to_owned()]).await.unwrap();
+        crate::capture_session::record_stop_failure(
+            root.path(),
+            "update",
+            &["vision_stop_timeout".into()],
+        );
+        let report = collect_redacted_from_dirs(&[root.path().to_owned()])
+            .await
+            .unwrap();
         assert!(report.contains("capture_stop_failed"));
         assert!(report.contains("trigger=update"));
         assert!(report.contains("vision_stop_timeout"));
@@ -728,7 +777,11 @@ mod tests {
             &event,
             &serde_json::json!({"ok": true, "recording_event_error": "persistence_failed", "recording_event_storage_code": "42P01"}),
         );
-        crate::enterprise::recording_events::acknowledge(&path, &event, &serde_json::json!({"recording_event_error":"expectation_state_mismatch"}));
+        crate::enterprise::recording_events::acknowledge(
+            &path,
+            &event,
+            &serde_json::json!({"recording_event_error":"expectation_state_mismatch"}),
+        );
         let report = collect_redacted_from_dirs(&[root.path().to_owned()])
             .await
             .unwrap();
@@ -1184,9 +1237,7 @@ mod tests {
             "installer_migration_failed: operation=copy_enterprise_config windows_result=5"
         ));
         assert!(report.contains("recovery=original_app_relaunch_result_0"));
-        assert!(report.contains(
-            "uninstaller_app_data_cleanup_failed: operation=remove_directory"
-        ));
+        assert!(report.contains("uninstaller_app_data_cleanup_failed: operation=remove_directory"));
         assert!(report.contains("path=current_profile_screenpipe_data"));
         assert!(report.contains("windows_result=145 outcome=data_retained"));
         assert!(!report.contains("private-person@example.com"));
@@ -1529,7 +1580,9 @@ mod tests {
 
     #[tokio::test]
     async fn uia_limits_survive_support_collection_and_rotation() {
-        use screenpipe_a11y::capture_diagnostics::{RetainedUiaIssue, UiaCaptureIssue};
+        use screenpipe_a11y::capture_diagnostics::{
+            report_slow_uia_provider, RetainedUiaIssue, UiaCaptureIssue,
+        };
         use screenpipe_a11y::tree::TruncationReason;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1539,6 +1592,11 @@ mod tests {
             .with_writer(std::fs::File::create(&current).unwrap())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
+            report_slow_uia_provider(
+                "GetFirstChildElementBuildCache",
+                Duration::from_millis(1001),
+                Duration::from_millis(1000),
+            );
             UiaCaptureIssue {
                 view: "control",
                 elapsed: Duration::from_millis(251),
@@ -1593,6 +1651,13 @@ mod tests {
             .await
             .unwrap();
         for evidence in [
+            "Windows UIA provider exceeded the response deadline",
+            "stage=\"GetFirstChildElementBuildCache\"",
+            "elapsed_ms=1001",
+            "budget_ms=1000",
+            "cause=\"provider_response_deadline\"",
+            "fallback=\"existing_ocr_path\"",
+            "accessibility_outcome=\"tree_unavailable_for_run\"",
             "UIA capture limited; screenshot recording remains available",
             "request_scope=\"element\"",
             "stage=\"traversal\"",
@@ -1863,6 +1928,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn current_app_log_survives_a_full_enterprise_support_bundle() {
+        let dir = tempdir().unwrap();
+        let mut files = Vec::new();
+        for day in 1..=MAX_FILES {
+            let root = dir.path().join(day.to_string());
+            std::fs::create_dir(&root).unwrap();
+            let path = root.join("enterprise-sync-error.log");
+            std::fs::write(&path, "retained sync failure").unwrap();
+            files.push(log_file(&path, day as u64));
+        }
+        for (date, marker, modified) in [
+            ("29", "previous app log", 100),
+            ("30", "raw upload startup verification failed", 101),
+        ] {
+            let path = dir
+                .path()
+                .join(format!("screenpipe-app.2026-11-{date}.log"));
+            std::fs::write(&path, marker).unwrap();
+            files.push(log_file(&path, modified));
+        }
+        let report = build_bundle(&owned_log_files(files)).await;
+        assert!(report.contains("raw upload startup verification failed"));
+        assert!(report.contains("retained sync failure"));
+        assert!(!report.contains("previous app log"));
+    }
+
+    #[tokio::test]
     async fn workflow_file_read_failure_survives_rotation_and_support_redaction() {
         let dir = tempdir().unwrap();
         let log = std::fs::File::create(dir.path().join("screenpipe.2026-09-18.0.log")).unwrap();
@@ -2110,5 +2202,141 @@ mod tests {
         assert!(report.contains("platform=Slack Huddle"));
         assert!(report.contains("recording resumed after restart"));
         assert!(!report.contains("private-person@example.com"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ui_event_spool_write_failure_reports_pending_count_without_event_content() {
+        use screenpipe_a11y::{EventData, UiEvent};
+        use screenpipe_core::raw_capture_ledger;
+        use screenpipe_engine::{run_ui_recorder_session_for_test, UiRecorderConfig};
+        use std::collections::VecDeque;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+
+        #[cfg(feature = "enterprise-support")]
+        let _ledger_lock = crate::enterprise::raw_upload::tests::LEDGER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                raw_capture_ledger::disable();
+                raw_capture_ledger::clear_ui_event_spool_diagnostic();
+            }
+        }
+        let _cleanup = Cleanup;
+
+        let root = tempdir().unwrap();
+        let spool_parent = root.path().join("spool");
+        raw_capture_ledger::configure(
+            spool_parent.clone(),
+            "ws-spool-fail".into(),
+            "sp_device_v1_abcdef0123456789abcdef0123456789".into(),
+        )
+        .unwrap();
+
+        // Replace the configured spool directory with a regular file so the
+        // UI-event spool write fails deterministically on every OS.
+        let scoped_dir = std::fs::read_dir(&spool_parent)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::remove_dir_all(&scoped_dir).unwrap();
+        std::fs::write(&scoped_dir, b"blocked-spool").unwrap();
+
+        let now = chrono::Utc::now();
+        let events = VecDeque::from(vec![
+            UiEvent {
+                id: None,
+                timestamp: now,
+                relative_ms: 10,
+                data: EventData::Text {
+                    content: "top-secret-passphrase-98765".into(),
+                    char_count: Some(27),
+                },
+                app_name: Some("SecretVaultApp".into()),
+                window_title: Some("Private Vault Window".into()),
+                browser_url: Some("https://vault.private.example/login".into()),
+                element: None,
+                frame_id: None,
+            },
+            UiEvent {
+                id: None,
+                timestamp: now + chrono::Duration::milliseconds(20),
+                relative_ms: 30,
+                data: EventData::Clipboard {
+                    operation: 'c',
+                    content: Some("clipboard-recovery-phrase-xyz".into()),
+                },
+                app_name: Some("SecretVaultApp".into()),
+                window_title: Some("Private Vault Window".into()),
+                browser_url: Some("https://vault.private.example/login".into()),
+                element: None,
+                frame_id: None,
+            },
+        ]);
+
+        let queue = Arc::new(Mutex::new(events));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop.clone();
+        let queue_clone = queue.clone();
+
+        run_ui_recorder_session_for_test(
+            None,
+            UiRecorderConfig {
+                enabled: true,
+                batch_timeout_ms: 15,
+                ..Default::default()
+            },
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            stop,
+            move |_| {
+                let mut q = queue_clone.lock().unwrap();
+                if let Some(ev) = q.pop_front() {
+                    Some(ev)
+                } else {
+                    stop_clone.store(true, Ordering::SeqCst);
+                    None
+                }
+            },
+        )
+        .await;
+
+        let logs_dir = root.path().join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let report = collect_redacted_from_dirs_at_root(&[logs_dir], root.path().to_path_buf())
+            .await
+            .unwrap();
+
+        assert!(
+            report.contains("=== Raw UI event spool diagnostics ==="),
+            "missing spool diagnostic header:\n{report}"
+        );
+        assert!(
+            report.contains("\"operation\":\"ui_event_spool_write\""),
+            "missing failed write operation:\n{report}"
+        );
+        assert!(
+            report.contains("\"pending_events\":2"),
+            "missing pending event count:\n{report}"
+        );
+        for secret in [
+            "top-secret-passphrase-98765",
+            "clipboard-recovery-phrase-xyz",
+            "SecretVaultApp",
+            "Private Vault Window",
+            "vault.private.example",
+        ] {
+            assert!(
+                !report.contains(secret),
+                "support report leaked event content {secret}:\n{report}"
+            );
+        }
     }
 }

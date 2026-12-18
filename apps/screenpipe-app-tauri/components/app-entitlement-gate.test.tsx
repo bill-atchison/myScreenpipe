@@ -38,6 +38,7 @@ const mocks = vi.hoisted(() => ({
     authenticationError: null as string | null,
     isManagedAuthenticated: true,
   },
+  retryRecordingAuthorization: null as (() => void) | null,
   selectAuthenticationMethod: vi.fn(),
   submitLicenseKey: vi.fn(async () => ({ ok: true })),
 }));
@@ -70,6 +71,7 @@ vi.mock("@/lib/hooks/use-managed-policy", () => ({
     authenticationState: mocks.enterprise.authenticationState,
     authenticationError: mocks.enterprise.authenticationError,
     isManagedAuthenticated: mocks.enterprise.isManagedAuthenticated,
+    retryRecordingAuthorization: mocks.retryRecordingAuthorization,
     selectAuthenticationMethod: mocks.selectAuthenticationMethod,
     submitLicenseKey: mocks.submitLicenseKey,
   }),
@@ -130,6 +132,7 @@ describe("AppEntitlementGate", () => {
     vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_DEV_BILLING_BYPASS", "false");
     vi.stubEnv("NEXT_PUBLIC_SCREENPIPE_DEV_LOGIN_SKIP", "false");
     mocks.state = { isSettingsLoaded: true, user: null };
+    mocks.retryRecordingAuthorization = null;
     mocks.enterpriseResolutionError = false;
     mocks.windowLabel = "home";
     mocks.enterprise = {
@@ -139,6 +142,55 @@ describe("AppEntitlementGate", () => {
       authenticationError: null,
       isManagedAuthenticated: true,
     };
+  });
+
+  it("stops capture for Basic overflow, keeps the modal on Escape, and resumes after verified Business", async () => {
+    const basic = baseUser({ subscription_plan: "standard", app_entitled: true });
+    const paid = (plan: string) => ({ active: true, plan, source: "subscription", checked_at: minsAgo(0), current_period_end: daysAhead(30), features: { app: true, cloud: plan === "pro" } });
+    mocks.state.user = { ...basic, entitlement: paid("standard") };
+    const tree = <AppEntitlementGate>{protectedApp}</AppEntitlementGate>;
+    const view = render(tree);
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+    expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
+
+    mocks.state.user = { ...mocks.state.user, recording_block_reason: "basic_domain_limit" };
+    view.rerender(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+    const dialog = await screen.findByRole("alertdialog", { name: "Upgrade to Business to keep recording" });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(dialog).toBeInTheDocument();
+    expect(mocks.stopScreenpipe).toHaveBeenCalledTimes(1);
+    expect(mocks.spawnScreenpipe).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Business" }));
+    expect(mocks.open).toHaveBeenCalledWith("https://screenpipe.com/account/billing?target_plan=pro");
+    mocks.loadUser.mockRejectedValueOnce(new Error("offline"));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh access" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t verify access");
+    expect(mocks.spawnScreenpipe).not.toHaveBeenCalled();
+
+    mocks.state.user = { ...basic, cloud_subscribed: true, subscription_plan: "pro", entitlement: paid("pro"), recording_block_reason: null };
+    view.rerender(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    await waitFor(() => expect(mocks.spawnScreenpipe).toHaveBeenCalledTimes(1), { timeout: 2000 });
+  });
+
+  it("stops capture for Free corporate domain overflow even when device_limit_exceeded is also present", async () => {
+    const free = baseUser({ subscription_plan: "none", app_entitled: false, cloud_subscribed: false });
+    const freeEntitlement = { active: false, plan: "none", source: "none", checked_at: minsAgo(0), features: { app: false, cloud: false } };
+    mocks.state.user = { ...free, entitlement: freeEntitlement };
+    const view = render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+    expect(screen.getByTestId("protected-app")).toBeInTheDocument();
+    expect(mocks.stopScreenpipe).not.toHaveBeenCalled();
+
+    mocks.state.user = {
+      ...mocks.state.user,
+      recording_block_reason: "basic_domain_limit",
+      device_limit_status: { allowed: false, reason: "device_limit_exceeded", limit: 1, active_count: 1 },
+    };
+    view.rerender(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+    const dialog = await screen.findByRole("alertdialog", { name: "Upgrade to Business to keep recording" });
+    expect(dialog).toBeInTheDocument();
+    expect(mocks.stopScreenpipe).toHaveBeenCalledTimes(1);
+    expect(mocks.spawnScreenpipe).not.toHaveBeenCalled();
   });
 
   it("lets the explicit dev login-skip build reach the app without a user", () => {
@@ -499,6 +551,25 @@ describe("AppEntitlementGate", () => {
     );
     expect(mocks.selectAuthenticationMethod).toHaveBeenCalledWith("account");
     expect(mocks.openLoginWindow).toHaveBeenCalled();
+  });
+
+  it("offers recording recovery without signing the employee out or opening the app", () => {
+    mocks.state.user = baseUser();
+    mocks.enterprise = {
+      isManagedDeployment: true,
+      isManagedDeploymentResolved: true,
+      authenticationState: "account",
+      authenticationError: "enterprise access was verified, but recording could not be enabled",
+      isManagedAuthenticated: false,
+    };
+    mocks.retryRecordingAuthorization = vi.fn();
+    render(<AppEntitlementGate>{protectedApp}</AppEntitlementGate>);
+
+    expect(screen.queryByText("Account not authorized")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry recording setup" }));
+    expect(mocks.retryRecordingAuthorization).toHaveBeenCalledOnce();
+    expect(mocks.openLoginWindow).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("protected-app")).not.toBeInTheDocument();
   });
 
   it("keeps the selected account route gated until the account is accepted", async () => {

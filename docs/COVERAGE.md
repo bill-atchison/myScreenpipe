@@ -24,29 +24,29 @@ results and `cargo llvm-cov` data on top when judging release confidence.
 
 ### Tauri E2E
 
-- Mapped specs: 139
-- Declared test blocks: 394
-- Weighted coverage points: 317.6
+- Mapped specs: 134
+- Declared test blocks: 393
+- Weighted coverage points: 317.5
 
 | Platform | Specs | Declared tests | Weighted points | Layers | Features | Critical score |
 | --- | --- | --- | --- | --- | --- | --- |
-| windows | 106 | 335 | 280.0 | 15 | 119 | 85% |
-| macos | 134 | 355 | 287.0 | 17 | 126 | 88% |
-| linux | 92 | 288 | 246.2 | 14 | 114 | 80% |
+| windows | 101 | 334 | 279.9 | 15 | 116 | 85% |
+| macos | 129 | 354 | 286.9 | 17 | 123 | 88% |
+| linux | 92 | 288 | 246.2 | 14 | 112 | 80% |
 
 ### Core Engine
 
 - Mapped suites: 37
-- Mapped Rust files: 427
-- Active test blocks: 4213
-- Ignored/manual test blocks: 207
-- Weighted coverage points: 3459.8
+- Mapped Rust files: 433
+- Active test blocks: 4261
+- Ignored/manual test blocks: 210
+- Weighted coverage points: 3498.0
 
 | Platform | Suites | Active tests | Ignored tests | Weighted points | Layers | Flows | Critical score |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| windows | 33 | 4045 | 184 | 3384.8 | 21 | 11 | 100% |
-| macos | 32 | 4093 | 168 | 3382.1 | 22 | 11 | 100% |
-| linux | 29 | 3623 | 159 | 3003.2 | 20 | 11 | 100% |
+| windows | 33 | 4090 | 187 | 3421.7 | 21 | 11 | 100% |
+| macos | 32 | 4135 | 171 | 3416.3 | 22 | 11 | 100% |
+| linux | 29 | 3661 | 162 | 3034.0 | 20 | 11 | 100% |
 
 ## Refresh
 

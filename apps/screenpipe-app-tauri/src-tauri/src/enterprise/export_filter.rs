@@ -115,6 +115,7 @@ pub(super) async fn filter_request(
             row.context = serde_json::json!({});
         }
     }
+    super::apply_input_upload_policy(&cfg.license_key, &mut ui);
     let mut body = screenpipe_telemetry_wire::build_jsonl_with_semantic_streams(
         &cfg.device_id,
         &cfg.device_label,
@@ -505,6 +506,8 @@ mod tests {
 
     fn frame(id: i64, text: &str) -> FrameRow {
         FrameRow {
+            monitor_name: None,
+            focused: None,
             frame_id: id,
             timestamp: "2026-10-09T00:00:00Z".into(),
             app_name: None,
@@ -678,6 +681,8 @@ mod snapshot_refusal_tests {
             }
         }
         let frame = FrameRow {
+            monitor_name: None,
+            focused: None,
             frame_id: 1,
             timestamp: "2026-01-01T01:00:00Z".into(),
             app_name: None,

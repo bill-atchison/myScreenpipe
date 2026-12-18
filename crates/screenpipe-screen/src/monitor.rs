@@ -130,7 +130,7 @@ pub struct SafeMonitor {
     /// desktops that do not implement the wlroots screencopy protocol.
     #[cfg(target_os = "linux")]
     portal_capture: Arc<linux_portal::PortalCaptureSession>,
-    /// Geometry refreshed by the monitor watcher for the active Streaming session.
+    /// Windows screenshot geometry refreshed by the monitor watcher.
     #[cfg(target_os = "windows")]
     streaming_geometry: Arc<RwLock<Arc<MonitorData>>>,
     /// Persistent WGC capture session to avoid orange border flash from per-frame session lifecycle.
@@ -323,6 +323,31 @@ mod tests {
         assert_eq!(current.bounds(), (-1024, 120, 1024, 768));
         assert!(!Arc::ptr_eq(&old_geometry, &current));
         assert_eq!(old_geometry.bounds(), (0, 0, 1024, 768));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    #[ignore = "requires a live unlocked Windows console"]
+    async fn filtered_capture_withholds_unavailable_display() {
+        use crate::capture_screenshot_by_window::{ExclusionSources, WindowFilters};
+        use crate::screenshot_privacy::capture_monitor_frame_filtered;
+
+        let monitor = make_test_monitor(u32::MAX, "unavailable", 1440, 2560, -1440, 0);
+        let result = capture_monitor_frame_filtered(
+            &monitor,
+            &WindowFilters::new(&[], &[], &[]),
+            ExclusionSources::default(),
+            &[],
+            false,
+        )
+        .await;
+        let error = result
+            .err()
+            .expect("an unavailable display cannot provide pixels");
+        assert!(
+            format!("{error:#}").contains("capture Windows display"),
+            "{error:#}"
+        );
     }
 
     #[test]

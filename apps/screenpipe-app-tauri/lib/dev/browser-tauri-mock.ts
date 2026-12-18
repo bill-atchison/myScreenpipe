@@ -41,14 +41,12 @@ const NOOP_COMMANDS = new Set([
   "open_login_window",
   "open_viewer_window",
   "open_permission_settings",
-  "owned_browser_hide",
   "reencrypt_store",
   "refresh_tray_menu",
   "request_permission",
   "resume_global_shortcuts",
   "set_browser_cookie_access_state",
   "set_native_theme",
-  "show_window_activated",
   "spawn_screenpipe",
   "stop_screenpipe",
   "suspend_global_shortcuts",
@@ -267,11 +265,14 @@ function handleWindowCommand(command: string): unknown {
 }
 
 export function createBrowserIpcMock(options: BrowserIpcMockOptions) {
+  const simulatingRecorderStartup = options.mode === "mock" && options.scenario === "recorder-startup";
+  const bootStartedAt = Date.now();
+  let capturePaused = false;
   let storageMigration: StorageMigrationStatus = {
     app_session_id: crypto.randomUUID(),
     root: "/Users/screenpipe/.screenpipe", busy: false, message: "", error: null,
     pending: false, in_place: true, bytes_saved: null, available_bytes: 3_000_000_000, completed: false, using_new_storage: false, generation: null,
-    source_bytes: 13_000_000_000, migrated_bytes: null, can_migrate: true,
+    source_bytes: 13_000_000_000, migrated_bytes: null, can_migrate: !simulatingRecorderStartup,
     can_cancel: false, can_delete_source: false, blocked_reason: null,
   };
   let migrationStartedAt = 0;
@@ -461,6 +462,16 @@ export function createBrowserIpcMock(options: BrowserIpcMockOptions) {
     }
 
     switch (command) {
+      case "get_boot_phase":
+        return {
+          phase: simulatingRecorderStartup && Date.now() - bootStartedAt < 20_000
+            ? "migrating_database"
+            : "ready",
+          sinceEpochSecs: Math.floor(bootStartedAt / 1000),
+          message: null,
+          error: null,
+          cpuCompatMode: false,
+        };
       case "get_keychain_status":
         return { state: "unavailable" };
       case "get_env":
@@ -475,22 +486,6 @@ export function createBrowserIpcMock(options: BrowserIpcMockOptions) {
         return { ...storageMigration };
       case "get_storage_migration_activity":
         return { ...migrationActivity, elapsed_seconds: migrationActivity.busy ? Math.floor((Date.now() - migrationStartedAt) / 1000) : migrationActivity.elapsed_seconds };
-      case "compact_storage": {
-        if (input.root !== storageMigration.root || input.generation !== storageMigration.generation || !storageMigration.generation || storageMigration.busy) {
-          throw new Error("Storage changed. Review storage and confirm compaction again.");
-        }
-        migrationStartedAt = Date.now();
-        storageMigration = { ...storageMigration, busy: true };
-        migrationActivity = { ...migrationActivity, busy: true, completed: false, message: "compacting database; recording and history are paused" };
-        emitMigrationActivity();
-        // Synthetic time for inspecting the same progress gate used by native maintenance.
-        return new Promise(resolve => setTimeout(() => {
-          storageMigration = { ...storageMigration, busy: false };
-          migrationActivity = { ...migrationActivity, busy: false, message: "" };
-          emitMigrationActivity();
-          resolve(null);
-        }, 2000));
-      }
       case "start_storage_migration": {
         if (input.root !== storageMigration.root || storageMigration.busy) throw new Error("Storage changed or migration is already running.");
         migrationStartedAt = Date.now();
@@ -786,6 +781,9 @@ export function createBrowserIpcMock(options: BrowserIpcMockOptions) {
         }
         return null;
       }
+      case "list_starred_sessions":
+        return [];
+      case "show_window_activated":
       case "show_window": {
         const target = input.window as { Home?: { page?: string | null } } | undefined;
         if (target?.Home?.page != null) {
@@ -815,8 +813,13 @@ export function createBrowserIpcMock(options: BrowserIpcMockOptions) {
       case "get_activity_history":
         return mockActivityHistory(input.start, input.end);
       case "is_enterprise_build_cmd":
-      case "is_capture_paused":
         return false;
+      case "start_capture":
+      case "stop_capture":
+        capturePaused = command === "stop_capture";
+        return null;
+      case "is_capture_paused":
+        return capturePaused;
       case "do_permissions_check":
         return {
           screenRecording: "granted",

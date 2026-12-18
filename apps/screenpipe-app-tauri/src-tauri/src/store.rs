@@ -1839,6 +1839,7 @@ pub struct User {
     pub subscription_plan: Option<String>,
     pub entitlement: Option<serde_json::Value>,
     pub enterprise_account: Option<serde_json::Value>,
+    pub recording_block_reason: Option<String>,
 }
 
 impl Default for User {
@@ -1864,6 +1865,7 @@ impl Default for User {
             subscription_plan: None,
             entitlement: None,
             enterprise_account: None,
+            recording_block_reason: None,
         }
     }
 }
@@ -2444,6 +2446,10 @@ impl SettingsStore {
 
     pub fn to_recording_settings(&self) -> screenpipe_config::RecordingSettings {
         let mut settings = self.recording.clone();
+        #[cfg(feature = "enterprise-support")]
+        if let Some(managed) = self.extra.get("enterpriseManagedSettings") {
+            crate::enterprise::managed_settings::apply_exclusions(&mut settings, managed);
+        }
         // App context is built in, even for old stores with the toggle off.
         // The remote emergency shutoff below still takes precedence.
         settings.enable_semantic_context = true;

@@ -7,6 +7,7 @@
 use anyhow::Result;
 use dashmap::{DashMap, DashSet};
 use screenpipe_config::{DomainRule, SemanticContextMode, UrlRule};
+use screenpipe_core::pii_removal::PiiRemovalScope;
 use screenpipe_db::DatabaseManager;
 use screenpipe_screen::monitor::{get_monitor_by_id, list_monitors};
 use screenpipe_screen::PipelineMetrics;
@@ -42,7 +43,7 @@ pub struct VisionManagerConfig {
     pub ignored_urls: Vec<UrlRule>,
     pub included_urls: Vec<DomainRule>,
     pub vision_metrics: Arc<PipelineMetrics>,
-    pub use_pii_removal: bool,
+    pub pii_removal_scope: PiiRemovalScope,
     /// Stable IDs of monitors the user selected for recording (e.g. "MSI G271_1920x1080_2002,-1080").
     /// Empty means no explicit selection — honour `use_all_monitors` instead.
     pub monitor_ids: Vec<String>,
@@ -128,7 +129,7 @@ pub struct VisionManager {
     monitor_configurations: Arc<DashMap<u32, screenpipe_screen::monitor::CaptureConfiguration>>,
     /// Clones of active Windows Streaming handles for topology updates.
     #[cfg(target_os = "windows")]
-    streaming_monitors: Arc<DashMap<u32, screenpipe_screen::monitor::SafeMonitor>>,
+    windows_monitors: Arc<DashMap<u32, screenpipe_screen::monitor::SafeMonitor>>,
     /// Per-monitor pipeline heartbeat. Aggregate metrics remain in `config` for
     /// `/health`; these independent clocks are exclusively the recovery source
     /// so partial multi-display stalls are observable.
@@ -265,7 +266,7 @@ impl VisionManager {
             #[cfg(target_os = "macos")]
             monitor_configurations: Arc::new(DashMap::new()),
             #[cfg(target_os = "windows")]
-            streaming_monitors: Arc::new(DashMap::new()),
+            windows_monitors: Arc::new(DashMap::new()),
             monitor_liveness: Arc::new(DashMap::new()),
             hd_recording_tasks: Arc::new(DashMap::new()),
             trigger_tx,
@@ -634,7 +635,7 @@ impl VisionManager {
         #[cfg(target_os = "macos")]
         let configuration = monitor.capture_configuration();
         #[cfg(target_os = "windows")]
-        let streaming_monitor = self.config.streaming_mode.then(|| monitor.clone());
+        let windows_monitor = monitor.clone();
         let liveness = Arc::new(PipelineMetrics::new());
         let handle = self
             .start_event_driven_monitor(monitor_id, monitor, liveness.clone())
@@ -645,9 +646,7 @@ impl VisionManager {
         self.monitor_configurations
             .insert(monitor_id, configuration);
         #[cfg(target_os = "windows")]
-        if let Some(monitor) = streaming_monitor {
-            self.streaming_monitors.insert(monitor_id, monitor);
-        }
+        self.windows_monitors.insert(monitor_id, windows_monitor);
         self.recording_tasks.insert(monitor_id, handle);
 
         Ok(())
@@ -718,11 +717,13 @@ impl VisionManager {
             capture_window_bounds: self.config.focused_window_screenshots,
             ignore_incognito_windows: self.config.ignore_incognito_windows,
             enhanced_incognito_detection: self.config.enhanced_incognito_detection,
-            capture_app_identity: self.config.enable_semantic_context
+            capture_app_identity: (self.config.enable_semantic_context
                 && (self.config.semantic_context_mode.includes_memory()
-                    || self.config.semantic_context_mode.includes_computer_use()),
-            capture_semantic_structure: self.config.enable_semantic_context
-                && self.config.semantic_context_mode.includes_memory(),
+                    || self.config.semantic_context_mode.includes_computer_use()))
+                || screenpipe_core::raw_capture_ledger::is_enabled(),
+            capture_semantic_structure: (self.config.enable_semantic_context
+                && self.config.semantic_context_mode.includes_memory())
+                || screenpipe_core::raw_capture_ledger::is_enabled(),
             capture_automation_structure: self.config.enable_semantic_context
                 && self.config.semantic_context_mode.includes_computer_use(),
             ..TreeWalkerConfig::default()
@@ -779,7 +780,7 @@ impl VisionManager {
         let monitor = Arc::new(monitor);
         let vision_metrics = self.config.vision_metrics.clone();
         let hot_frame_cache = db.as_ref().and(self.hot_frame_cache.clone());
-        let use_pii_removal = self.config.use_pii_removal;
+        let pii_removal_scope = self.config.pii_removal_scope;
         let pause_on_drm_content = self.config.pause_on_drm_content;
         let languages = self.config.languages.clone();
         let power_profile_rx = self.power_profile_rx.clone();
@@ -839,7 +840,7 @@ impl VisionManager {
                 vision_metrics,
                 monitor_liveness,
                 hot_frame_cache,
-                use_pii_removal,
+                pii_removal_scope,
                 pause_on_drm_content,
                 languages,
                 power_profile_rx,
@@ -867,7 +868,7 @@ impl VisionManager {
     pub async fn stop_monitor(&self, monitor_id: u32) -> Result<()> {
         self.monitor_liveness.remove(&monitor_id);
         #[cfg(target_os = "windows")]
-        self.streaming_monitors.remove(&monitor_id);
+        self.windows_monitors.remove(&monitor_id);
         #[cfg(target_os = "macos")]
         self.monitor_configurations.remove(&monitor_id);
         // Stop the HD recorder first. Aborting drops its ffmpeg stdin, which
@@ -924,7 +925,7 @@ impl VisionManager {
         for id in &dead {
             self.monitor_liveness.remove(id);
             #[cfg(target_os = "windows")]
-            self.streaming_monitors.remove(id);
+            self.windows_monitors.remove(id);
             #[cfg(target_os = "macos")]
             self.monitor_configurations.remove(id);
             if let Some((_, handle)) = self.recording_tasks.remove(id) {
@@ -972,11 +973,11 @@ impl VisionManager {
     }
 
     #[cfg(target_os = "windows")]
-    pub(crate) fn refresh_streaming_monitor_geometry(
+    pub(crate) fn refresh_windows_monitor_geometry(
         &self,
         fresh: &screenpipe_screen::monitor::SafeMonitor,
     ) {
-        if let Some(active) = self.streaming_monitors.get(&fresh.id()) {
+        if let Some(active) = self.windows_monitors.get(&fresh.id()) {
             active.update_streaming_geometry(fresh);
         }
     }
@@ -1133,7 +1134,7 @@ mod tests {
             ignored_urls: vec![],
             included_urls: vec![],
             vision_metrics: Arc::new(PipelineMetrics::default()),
-            use_pii_removal: false,
+            pii_removal_scope: PiiRemovalScope::Disabled,
             monitor_ids,
             use_all_monitors: false,
             ignore_incognito_windows: false,

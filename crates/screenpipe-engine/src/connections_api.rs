@@ -1251,6 +1251,7 @@ async fn gcal_events(
 #[derive(Serialize)]
 struct GoogleAccountSnapshot {
     instance: Option<String>,
+    account_email: Option<String>,
     // None means failed, never deleted. An empty list is a successful refresh.
     events: Option<Vec<Value>>,
     error: Option<String>,
@@ -1293,12 +1294,13 @@ async fn gcal_account_snapshots(
                 .as_ref()
                 .err()
                 .is_some_and(|e| e.is::<GcalAuthError>());
-            let (events, error) = match result {
-                Ok(events) => (Some(events), None),
-                Err(error) => (None, Some(format!("{error:#}"))),
+            let (events, account_email, error) = match result {
+                Ok((events, account_email)) => (Some(events), account_email, None),
+                Err(error) => (None, None, Some(format!("{error:#}"))),
             };
             GoogleAccountSnapshot {
                 instance,
+                account_email,
                 events,
                 error,
                 auth_required,
@@ -1338,7 +1340,7 @@ async fn gcal_fetch_all_calendars(
     account_label: &str,
     hours_back: i64,
     hours_ahead: i64,
-) -> anyhow::Result<Vec<Value>> {
+) -> anyhow::Result<(Vec<Value>, Option<String>)> {
     let base = reqwest::Url::parse(base)?;
     let mut calendars = gcal_fetch_items(
         client
@@ -1358,6 +1360,7 @@ async fn gcal_fetch_all_calendars(
     let time_min = (now - chrono::Duration::hours(hours_back)).to_rfc3339();
     let time_max = (now + chrono::Duration::hours(hours_ahead)).to_rfc3339();
     let mut lists = Vec::new();
+    let mut account_email = None;
     for calendar in calendars {
         // Read/write access to someone else's calendar does not make its
         // meetings the connected user's. Keep this check even if a provider
@@ -1378,7 +1381,11 @@ async fn gcal_fetch_all_calendars(
             .extend(["calendars", id, "events"]);
         // Preserve the primary calendar's previous label/identity. Other calendars
         // use their stable ID rather than their mutable display title.
-        let label = if calendar["primary"].as_bool() == Some(true) {
+        let primary = calendar["primary"].as_bool() == Some(true);
+        let label = if primary {
+            // Google's primary calendar ID identifies the connected account,
+            // including older OAuth connections stored without an instance name.
+            account_email = Some(id.to_owned());
             account_label.to_string()
         } else {
             format!("{account_label} / {id}")
@@ -1391,10 +1398,10 @@ async fn gcal_fetch_all_calendars(
             ("maxResults", "250"),
             ("conferenceDataVersion", "1"),
         ]);
-        let mut events = gcal_fetch_pages(request, &label)
+        let mut events = gcal_fetch_pages(request, &label, account_email.as_deref())
             .await
             .map_err(|e| anyhow::anyhow!("calendar_events: {e}"))?;
-        if calendar["primary"].as_bool() != Some(true) {
+        if !primary {
             for event in &mut events {
                 if let Some(event_id) = event["id"].as_str().filter(|id| !id.is_empty()) {
                     event["id"] = json!(format!("{id}:{event_id}"));
@@ -1403,18 +1410,24 @@ async fn gcal_fetch_all_calendars(
         }
         lists.push(events);
     }
-    Ok(merge_gcal_events(lists))
+    Ok((merge_gcal_events(lists), account_email))
 }
 
 async fn gcal_fetch_pages(
     request: reqwest::RequestBuilder,
     calendar_label: &str,
+    account_email: Option<&str>,
 ) -> anyhow::Result<Vec<Value>> {
     Ok(gcal_fetch_items(request)
         .await?
         .into_iter()
         .filter(google_calendar_event_is_available)
-        .map(|item| google_calendar_event_json(&item, calendar_label))
+        .map(|item| {
+            let mut event = google_calendar_event_json(&item, calendar_label);
+            event["reminderParticipation"] =
+                json!(google_reminder_participation(&item, account_email));
+            event
+        })
         .collect())
 }
 
@@ -1467,6 +1480,49 @@ fn google_calendar_event_is_available(item: &Value) -> bool {
         })
 }
 
+fn google_reminder_participation(item: &Value, account_email: Option<&str>) -> &'static str {
+    let Some(account) = account_email.filter(|email| !email.is_empty()) else {
+        return "unknown";
+    };
+    let matches_account = |person: &Value| {
+        person["email"]
+            .as_str()
+            .is_some_and(|email| email.eq_ignore_ascii_case(account))
+    };
+    let attendees = item["attendees"].as_array();
+    if let Some(attendee) = attendees.and_then(|people| {
+        people
+            .iter()
+            .find(|person| matches_account(person) && person["resource"] != true)
+    }) {
+        return match attendee["responseStatus"].as_str() {
+            Some("declined") => "declined",
+            Some("accepted") => "accepted",
+            _ => "invited",
+        };
+    }
+    if matches_account(&item["organizer"]) {
+        return "accepted";
+    }
+    if item["attendeesOmitted"] == true
+        || item["guestsCanSeeOtherGuests"] == false
+        || !attendees.is_some_and(|people| {
+            !people.is_empty()
+                && people.iter().all(|person| {
+                    person["email"]
+                        .as_str()
+                        .is_some_and(|email| !email.is_empty())
+                })
+        })
+        || !item["organizer"]["email"]
+            .as_str()
+            .is_some_and(|email| !email.is_empty())
+    {
+        return "unknown";
+    }
+    "notInvited"
+}
+
 fn google_calendar_event_json(item: &Value, calendar_label: &str) -> Value {
     let start = item["start"]["dateTime"]
         .as_str()
@@ -1497,6 +1553,7 @@ fn google_calendar_event_json(item: &Value, calendar_label: &str) -> Value {
         "start": start,
         "end": end,
         "attendees": attendees,
+        "calendarEventUrl": item["htmlLink"].as_str(),
         "location": item["location"].as_str(),
         "meetingUrl": meeting_url,
         "excludeFromMeetingDetection": google_calendar_event_is_reference_reminder(item),
@@ -3222,11 +3279,7 @@ async fn browser_status(
 }
 
 // ---------------------------------------------------------------------------
-// Browser registry — uniform API for every kind of browser the agent can
-// drive. The agent reads `GET /connections/browsers`, picks one by id, and
-// calls `/navigate`, `/snapshot`, or `/eval`. Same shape regardless of
-// whether the underlying browser is the user's real Chrome (via the
-// extension) or an app-managed owned webview.
+// Browser registry — discover and control the paired browser extension.
 // ---------------------------------------------------------------------------
 
 /// Compose the LLM-facing description for a browser registry entry. Leads
@@ -3320,7 +3373,6 @@ struct BrowserNavigateBody {
 async fn browser_run_navigate(
     State(state): State<ConnectionsState>,
     Path(id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<BrowserNavigateBody>,
 ) -> (StatusCode, Json<Value>) {
     // Validate the URL up front so a malformed input returns 400 (client
@@ -3332,18 +3384,6 @@ async fn browser_run_navigate(
         );
     }
 
-    // Owner of this navigation — the chat/session id the calling agent or pipe
-    // runs under. Injected by the agent's curl shim (see
-    // `screenpipe-core::agents::bash_env`) as `x-screenpipe-session`. It rides
-    // the navigate event to the frontend so the embedded owned-browser sidebar
-    // can ignore navigations that belong to a chat other than the one on
-    // screen (the singleton browser is otherwise shared by every chat + pipe).
-    let owner = headers
-        .get("x-screenpipe-session")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
     let browser = match state.browser_registry.get(&id).await {
         Some(b) => b,
         None => {
@@ -3354,7 +3394,7 @@ async fn browser_run_navigate(
         }
     };
 
-    match browser.navigate_with_owner(&body.url, owner).await {
+    match browser.navigate(&body.url).await {
         Ok(()) => (
             StatusCode::OK,
             Json(json!({
@@ -3469,7 +3509,6 @@ struct BrowserActBody {
 async fn browser_run_act(
     State(state): State<ConnectionsState>,
     Path(id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<BrowserActBody>,
 ) -> (StatusCode, Json<Value>) {
     let action = body.action.trim().to_lowercase();
@@ -3493,12 +3532,6 @@ async fn browser_run_act(
         );
     }
 
-    let owner = headers
-        .get("x-screenpipe-session")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
     let browser = match state.browser_registry.get(&id).await {
         Some(b) => b,
         None => {
@@ -3511,7 +3544,7 @@ async fn browser_run_act(
 
     let script = browser_act_script(ref_id, &action, body.value.as_deref());
     let timeout = std::time::Duration::from_secs(body.timeout_secs.unwrap_or(15).min(60));
-    match browser.eval_with_owner(&script, None, timeout, owner).await {
+    match browser.eval(&script, None, timeout).await {
         Ok(r) if r.ok => {
             // The script itself returns {ok:false} for ref-not-found / no
             // matching option — surface that as 422, success as 200.
@@ -3551,25 +3584,11 @@ async fn browser_run_act(
 }
 
 /// POST /connections/browsers/:id/eval — run JS in the named browser.
-///
-/// When `url` is supplied this is a navigate-and-scrape: the owned browser
-/// navigates first, then runs `code`. That navigation must carry the same
-/// `x-screenpipe-session` owner tag as the dedicated `/navigate` endpoint, or
-/// a background pipe's eval-with-url pops its page into whatever chat is on
-/// screen (the singleton owned-browser is shared by every chat + pipe). See
-/// `browser_run_navigate` and `screenpipe-core::agents::bash_env`.
 async fn browser_run_eval(
     State(state): State<ConnectionsState>,
     Path(id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<BrowserEvalBody>,
 ) -> (StatusCode, Json<Value>) {
-    let owner = headers
-        .get("x-screenpipe-session")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
     let browser = match state.browser_registry.get(&id).await {
         Some(b) => b,
         None => {
@@ -3581,10 +3600,7 @@ async fn browser_run_eval(
     };
 
     let timeout = std::time::Duration::from_secs(body.timeout_secs.unwrap_or(30).min(120));
-    match browser
-        .eval_with_owner(&body.code, body.url.as_deref(), timeout, owner)
-        .await
-    {
+    match browser.eval(&body.code, body.url.as_deref(), timeout).await {
         Ok(r) => {
             let status = if r.ok {
                 StatusCode::OK
@@ -4405,6 +4421,40 @@ mod tests {
     /// the escaping in `connections::imap` stays the enforcement point rather
     /// than a belt-and-braces nicety somebody later removes.
     #[test]
+    fn reminder_participation_matches_the_google_account_not_the_shared_calendar_self_flag() {
+        let shared = json!({
+            "organizer": {"email": "organizer@example.test"},
+            "attendees": [{"email": "coworker@example.test", "self": true, "responseStatus": "accepted"}]
+        });
+        let account = Some("user@example.test");
+        assert_eq!(
+            google_reminder_participation(&shared, account),
+            "notInvited"
+        );
+        let mut incomplete = shared.clone();
+        incomplete["attendeesOmitted"] = json!(true);
+        assert_eq!(
+            google_reminder_participation(&incomplete, account),
+            "unknown"
+        );
+        incomplete["attendees"][0] =
+            json!({"email": "User@example.test", "responseStatus": "tentative"});
+        assert_eq!(
+            google_reminder_participation(&incomplete, account),
+            "invited"
+        );
+        incomplete["attendees"][0]["responseStatus"] = json!("declined");
+        assert_eq!(
+            google_reminder_participation(&incomplete, account),
+            "declined"
+        );
+        assert_eq!(
+            google_reminder_participation(&shared, Some("organizer@example.test")),
+            "accepted"
+        );
+    }
+
+    #[test]
     fn imap_search_query_reaches_the_connector_with_control_bytes_intact() {
         let uri: axum::http::Uri = "/imap/messages?query=invoice%0D%0Ax9%20EXPUNGE&limit=5"
             .parse()
@@ -4859,7 +4909,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = reqwest::Client::new();
-        let events = gcal_fetch_pages(client.get(server.uri()), "Work")
+        let events = gcal_fetch_pages(client.get(server.uri()), "Work", None)
             .await
             .unwrap();
         assert_eq!(
@@ -4874,7 +4924,7 @@ mod tests {
             .with_priority(1)
             .mount(&server)
             .await;
-        assert!(gcal_fetch_pages(client.get(server.uri()), "Work")
+        assert!(gcal_fetch_pages(client.get(server.uri()), "Work", None)
             .await
             .is_err());
     }
@@ -4971,13 +5021,13 @@ mod tests {
             .and(query_param("showHidden", "false"))
             .and(query_param("minAccessRole", "owner"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "items": [{"id":"primary-id", "primary":true, "accessRole":"owner"}],
+                "items": [{"id":"work@example.test", "primary":true, "accessRole":"owner"}],
                 "nextPageToken":"second"
             })))
             .with_priority(2)
             .mount(&server)
             .await;
-        Mock::given(path("/calendars/primary-id/events"))
+        Mock::given(path("/calendars/work@example.test/events"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[]})))
             .mount(&server)
             .await;
@@ -4986,7 +5036,7 @@ mod tests {
                 "id":"secondary", "start":{"dateTime":"2026-10-02T18:00:00Z"},
                 "end":{"dateTime":"2026-10-02T18:30:00Z"}, "hangoutLink":"https://meet.google.com/abc-defg-hij"
             }]}))).mount(&server).await;
-        let events = gcal_fetch_all_calendars(
+        let (events, account_email) = gcal_fetch_all_calendars(
             &reqwest::Client::new(),
             &format!("{}/", server.uri()),
             "test-token",
@@ -4996,6 +5046,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(account_email.as_deref(), Some("work@example.test"));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["id"], "secondary@example.com:secondary");
         assert_eq!(events[0]["calendarName"], "Work / secondary@example.com");
@@ -5051,7 +5102,7 @@ mod tests {
 
         // No event endpoints are mocked: querying any excluded calendar would
         // fail the snapshot instead of returning a successful empty refresh.
-        let events = gcal_fetch_all_calendars(
+        let (events, account_email) = gcal_fetch_all_calendars(
             &reqwest::Client::new(),
             &format!("{}/", server.uri()),
             "test-token",
@@ -5062,6 +5113,7 @@ mod tests {
         .await
         .unwrap();
         assert!(events.is_empty());
+        assert_eq!(account_email, None);
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
@@ -5538,7 +5590,7 @@ mod tests {
 
     #[test]
     fn browser_description_leads_with_navigate() {
-        let s = format_browser_description("base", "owned-default");
+        let s = format_browser_description("base", "user-browser");
         let nav = s.find("/navigate").expect("navigate must appear");
         let snap = s.find("/snapshot").expect("snapshot must appear");
         let eval_pos = s.find("/eval").expect("eval must appear");
@@ -5839,7 +5891,7 @@ mod tests {
 
     #[test]
     fn browser_description_advertises_act_by_ref() {
-        let s = format_browser_description("base", "owned-default");
+        let s = format_browser_description("base", "user-browser");
         assert!(
             s.contains("/act"),
             "description must teach the /act endpoint"
@@ -5850,119 +5902,6 @@ mod tests {
         let act = s.find("/act").unwrap();
         let eval_pos = s.find("/eval").unwrap();
         assert!(snap < act && act < eval_pos, "act ordering regressed: {s}");
-    }
-
-    /// Records the owner each `eval_with_owner` call receives so the route test
-    /// can prove the `x-screenpipe-session` header reaches the browser.
-    struct OwnerRecordingBrowser {
-        last_owner: Arc<Mutex<Option<String>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl screenpipe_connect::connections::browser::Browser for OwnerRecordingBrowser {
-        fn id(&self) -> &str {
-            "owned-default"
-        }
-        fn name(&self) -> &str {
-            "recorder"
-        }
-        fn description(&self) -> &str {
-            "records the owner passed to eval"
-        }
-        async fn is_ready(&self) -> bool {
-            true
-        }
-        async fn eval(
-            &self,
-            _code: &str,
-            _url: Option<&str>,
-            _timeout: std::time::Duration,
-        ) -> Result<
-            screenpipe_connect::connections::browser::EvalResult,
-            screenpipe_connect::connections::browser::EvalError,
-        > {
-            // Plain eval is un-owned; record None so a regression that routed
-            // through here (instead of eval_with_owner) is visible.
-            *self.last_owner.lock().await = None;
-            Ok(screenpipe_connect::connections::browser::EvalResult {
-                ok: true,
-                result: Some(json!("plain")),
-                error: None,
-            })
-        }
-        async fn eval_with_owner(
-            &self,
-            _code: &str,
-            _url: Option<&str>,
-            _timeout: std::time::Duration,
-            owner: Option<&str>,
-        ) -> Result<
-            screenpipe_connect::connections::browser::EvalResult,
-            screenpipe_connect::connections::browser::EvalError,
-        > {
-            *self.last_owner.lock().await = owner.map(|s| s.to_string());
-            Ok(screenpipe_connect::connections::browser::EvalResult {
-                ok: true,
-                result: Some(json!("ok")),
-                error: None,
-            })
-        }
-    }
-
-    /// Regression: a background pipe drives the owned browser via the
-    /// navigate-and-scrape `/eval` endpoint, which (like `/navigate`) carries
-    /// the `x-screenpipe-session` owner header the agent's curl shim injects.
-    /// The handler must forward it so the sidebar can keep the pipe's page out
-    /// of an unrelated chat. Before the fix, `/eval` ignored the header and the
-    /// owned-browser navigate event was emitted with owner=None — honored in
-    /// every chat.
-    #[tokio::test]
-    async fn browser_eval_forwards_session_owner_header() {
-        let dir = TempDir::new().unwrap();
-        let screenpipe_dir = dir.path().to_path_buf();
-        let last_owner = Arc::new(Mutex::new(None));
-        let registry = BrowserRegistry::new();
-        registry
-            .register(Arc::new(OwnerRecordingBrowser {
-                last_owner: last_owner.clone(),
-            }))
-            .await;
-
-        let cm = Arc::new(Mutex::new(ConnectionManager::new(
-            screenpipe_dir.clone(),
-            None,
-        )));
-        let wa = Arc::new(Mutex::new(WhatsAppGateway::new(screenpipe_dir.clone())));
-        let app = router(
-            cm,
-            wa,
-            screenpipe_dir,
-            None,
-            crate::routes::browser::BrowserBridge::new(),
-            registry,
-            None,
-        );
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/browsers/owned-default/eval")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("x-screenpipe-session", "pipe:reddit-poster")
-                    .body(Body::from(
-                        r#"{"code":"return 1","url":"https://example.com/scrape"}"#,
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            last_owner.lock().await.clone(),
-            Some("pipe:reddit-poster".to_string())
-        );
     }
 
     // -----------------------------------------------------------------------

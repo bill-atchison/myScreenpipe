@@ -25,6 +25,7 @@ use screenpipe_capture::paired_capture::{
     PairedCaptureOutcome, PairedCaptureResult,
 };
 use screenpipe_capture::{TreeWalkerWorker, TreeWalkerWorkerOutcome};
+use screenpipe_core::pii_removal::PiiRemovalScope;
 use screenpipe_core::window_pattern::{self, WindowPattern};
 use screenpipe_db::DatabaseManager;
 use screenpipe_screen::capture_screenshot_by_window::WindowFilters;
@@ -49,17 +50,10 @@ use tracing::{debug, error, info, warn};
 const CAPTURE_OPERATION_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(not(target_os = "macos"))]
 const CAPTURE_OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
-const TREE_WALK_WORKER_TIMEOUT_GRACE: Duration = Duration::from_millis(750);
 const WARM_VISUAL_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const WARM_FOCUS_BACKSTOP_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 const CONTEXT_CAPTURE_SETTLE: Duration = Duration::from_millis(750);
-
-fn tree_walk_worker_timeout(config: &TreeWalkerConfig) -> Duration {
-    config
-        .effective_walk_timeout()
-        .saturating_add(TREE_WALK_WORKER_TIMEOUT_GRACE)
-}
 
 /// Debug-only one-shot fault state for the exact production symptom where all
 /// monitor tasks remain alive but stop issuing capture heartbeats:
@@ -321,7 +315,7 @@ pub(crate) struct CaptureParams<'a> {
     pub window_filters: WindowFilters,
     ledger_window_filters: WindowFilters,
     pub ignored_patterns: Vec<WindowPattern>,
-    pub use_pii_removal: bool,
+    pub pii_removal_scope: PiiRemovalScope,
     pub pause_on_drm_content: bool,
     pub focused_window_screenshots: bool,
     pub languages: &'a [screenpipe_core::Language],
@@ -1031,7 +1025,7 @@ pub(crate) async fn event_driven_capture_loop(
     vision_metrics: Arc<screenpipe_screen::PipelineMetrics>,
     monitor_liveness: Arc<screenpipe_screen::PipelineMetrics>,
     hot_frame_cache: Option<Arc<HotFrameCache>>,
-    use_pii_removal: bool,
+    pii_removal_scope: PiiRemovalScope,
     pause_on_drm_content: bool,
     languages: Vec<screenpipe_core::Language>,
     power_profile_rx: Option<watch::Receiver<PowerProfile>>,
@@ -1207,7 +1201,7 @@ pub(crate) async fn event_driven_capture_loop(
         ),
         ledger_window_filters,
         ignored_patterns: WindowPattern::parse_list(&tree_walker_config.ignored_windows),
-        use_pii_removal,
+        pii_removal_scope,
         pause_on_drm_content,
         focused_window_screenshots,
         languages: &languages,
@@ -1697,21 +1691,18 @@ pub(crate) async fn event_driven_capture_loop(
             }
         }
 
-        // After unlock or wake, invalidate persistent SCStream handles so
-        // the next capture picks up fresh frames instead of stale ones.
+        // Retire stale streams after unlock, wake or display reconfiguration.
+        // A sibling monitor may already be using a fresh screenshot slot.
         // Use spawn_blocking to avoid blocking the tokio thread — the
         // underlying sck_rs::stop_all_streams() is a synchronous C call
         // that can block on system I/O and previously caused deadlocks.
         #[cfg(target_os = "macos")]
         if screenpipe_screen::stream_invalidation::take() {
-            info!(
-                "invalidating persistent streams after unlock/wake for monitor {}",
-                monitor_id
-            );
+            info!("processing stream invalidation on monitor {}", monitor_id);
             let invalidate_result = tokio::time::timeout(
                 Duration::from_secs(5),
                 tokio::task::spawn_blocking(|| {
-                    screenpipe_screen::stream_invalidation::invalidate_streams();
+                    screenpipe_screen::stream_invalidation::invalidate_stale_streams();
                 }),
             )
             .await;
@@ -2629,7 +2620,7 @@ struct LightweightFocusedMetadata {
 }
 
 fn capture_can_seed_visual_comparer(filters: &WindowFilters, focused_only: bool) -> bool {
-    !focused_only && !filters.has_window_patterns() && !filters.has_url_allowlist()
+    !focused_only && !filters.has_window_patterns()
 }
 
 fn mask_image_to_focused_window(
@@ -3229,19 +3220,16 @@ fn bypasses_capture_throttles(trigger: &CaptureTrigger) -> bool {
     )
 }
 
-/// Preserve the redacted desktop when only the focused window is filtered.
-/// URL, incognito, built-in exclusions and DRM retain their existing gates.
+/// Preserve the redacted desktop when only the focused window is filtered or
+/// focus metadata is unavailable. Confirmed excluded surfaces are already masked
+/// in the screenshot; incognito, built-in exclusions and DRM retain their gates.
 fn permits_redacted_desktop_without_focus(
     filters: &WindowFilters,
-    config: &screenpipe_a11y::tree::TreeWalkerConfig,
+    _config: &screenpipe_a11y::tree::TreeWalkerConfig,
     pixels_verified: bool,
     pause_on_drm: bool,
 ) -> bool {
-    pixels_verified
-        && filters.has_window_patterns()
-        && config.ignored_urls.is_empty()
-        && config.included_urls.is_empty()
-        && !pause_on_drm
+    pixels_verified && filters.has_window_patterns() && !pause_on_drm
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3270,8 +3258,11 @@ fn redacted_focus_decision(
                 RedactedFocusDecision::Withhold
             }
         }
-        // A rejected or unavailable focus check must not fall through to the
-        // unknown-monitor OCR path, which has no focused metadata to gate.
+        None | Some(FocusedWindowFilterResult::NotFound) if pixels_only_permitted => {
+            RedactedFocusDecision::PixelsOnly
+        }
+        // A confirmed skipped focus check (e.g. incognito) withholds when
+        // pixels-only desktop capture is not permitted.
         _ => RedactedFocusDecision::Withhold,
     }
 }
@@ -3408,7 +3399,7 @@ async fn persist_masked_screenshot(
         document_path: None,
         focused: false,
         capture_trigger: trigger.as_str(),
-        use_pii_removal: params.use_pii_removal,
+        pii_removal_scope: params.pii_removal_scope,
         languages: params.languages.to_vec(),
         elements_ref_frame_id: None,
         screenshot_disabled: false,
@@ -3721,6 +3712,10 @@ async fn do_capture(
     // Apply adaptive budget overrides: expensive apps (Electron/Discord) get
     // reduced max_nodes and timeout to avoid blocking their UI thread.
     let mut config = params.tree_walker_config.clone();
+    if screenpipe_core::raw_capture_ledger::is_enabled() {
+        config.capture_app_identity = true;
+        config.capture_semantic_structure = true;
+    }
 
     // Get focused metadata for budget decisions. AppSwitch triggers carry
     // the name directly; for all other triggers (visual change, idle, manual)
@@ -3788,8 +3783,16 @@ async fn do_capture(
     }
 
     use screenpipe_a11y::tree::TreeWalkResult;
+    #[cfg(target_os = "windows")]
+    let slow_uia_provider = monitor_hosts_focus
+        && screenshot_focus_pid
+            .or_else(|| get_foreground_window_identity_fresh().map(|target| target.pid))
+            .is_some_and(screenpipe_a11y::tree::windows_uia_tree_suppressed);
+    #[cfg(not(target_os = "windows"))]
+    let slow_uia_provider = false;
+
     let mut defer_text_extraction = false;
-    if let Some(ref app) = trigger_app {
+    if let Some(app) = trigger_app.as_ref().filter(|_| !slow_uia_provider) {
         let decision = walk_budget.should_walk(app);
         if !decision.walk && !bypass_capture_throttles {
             if cfg!(target_os = "windows") {
@@ -3824,10 +3827,13 @@ async fn do_capture(
     // different monitor would both waste work and pair unrelated pixels with
     // that window's tree, identity, and dedup hash. Non-focused monitors use
     // the screenshot-only path below instead.
-    let tree_walk_result = if monitor_hosts_focus && defer_text_extraction {
-        // The normal walk checks these filters before any provider request.
-        // Preserve that gate when no walk is admitted. URL, ignored popup and
-        // DRM policies need fresh tree data; fail closed when it is unavailable.
+    let tree_walk_result = if slow_uia_provider {
+        // A run-level UIA timeout uses the existing unavailable-tree OCR
+        // path, including on checkpoints, rather than temporary AX backoff.
+        None
+    } else if monitor_hosts_focus && defer_text_extraction {
+        // Check focused-window filters before saving deferred pixels; only
+        // confirmed exclusions block the screenshot.
         let filters = screenpipe_a11y::tree::check_focused_window_filters(config.clone())?;
         if !filters.permits_deferred_capture(&config) || params.pause_on_drm_content {
             return Ok(CaptureOutput {
@@ -3839,7 +3845,7 @@ async fn do_capture(
         }
         None
     } else if monitor_hosts_focus {
-        let worker_timeout = tree_walk_worker_timeout(&config);
+        let worker_timeout = config.worker_watchdog_timeout();
         match params
             .tree_walker
             .walk_with_timeout(config, worker_timeout)
@@ -4047,14 +4053,9 @@ async fn do_capture(
             debug!(
                 before = ?foreground_identity_before,
                 after = ?foreground_identity_after,
-                "foreground identity changed or was unknown across capture; rejecting frame"
+                "foreground identity changed or was unknown across capture; preserving frame without pixel-aligned AX"
             );
-            return Ok(CaptureOutput {
-                result: None,
-                image,
-                elements_deduped: false,
-                corrupt: None,
-            });
+            tree_snapshot = None;
         }
     }
     if tree_snapshot.is_some() && !ax_screenshot_coherent {
@@ -4136,7 +4137,7 @@ async fn do_capture(
 
     // Use tree metadata by default, but for focus-change triggers prefer the
     // event payload when the tree lags or reports the wrong frontmost target.
-    let (app_name_owned, window_name_owned, browser_url_owned, document_path_owned) =
+    let (mut app_name_owned, mut window_name_owned, mut browser_url_owned, mut document_path_owned) =
         if ax_screenshot_coherent {
             resolve_capture_metadata(
                 tree_snapshot.as_ref(),
@@ -4252,20 +4253,27 @@ async fn do_capture(
         });
     }
 
-    // Final URL gate after metadata resolution. This protects the OCR fallback
-    // and every other path that can continue after a missing tree. A non-empty
-    // URL policy requires a fresh, coherent hostname for browser content,
-    // independent of the URL scheme.
-    // Native apps remain governed by app/window filters; unknown ownership,
-    // hostless browser pages and missing browser URLs fail closed.
-    if !window_filters.is_valid(
-        app_name_owned.as_deref().unwrap_or_default(),
-        window_name_owned.as_deref().unwrap_or_default(),
-    ) || !window_filters
+    // Final window and URL gate after metadata resolution. Only confirmed
+    // exclusions reject the capture: unconfirmed focus metadata (such as a
+    // secondary monitor) or missing browser URLs are allowed through.
+    let has_resolved_window_identity = app_name_owned.is_some() || window_name_owned.is_some();
+    let window_disallowed = has_resolved_window_identity
+        && !window_filters.is_valid(
+            app_name_owned.as_deref().unwrap_or_default(),
+            window_name_owned.as_deref().unwrap_or_default(),
+        );
+    let url_disallowed = !window_filters
         .should_capture_window_url(app_name_owned.as_deref(), browser_url_owned.as_deref())
-    {
+        || (browser_url_owned.is_none()
+            && app_name_owned
+                .as_deref()
+                .is_some_and(screenpipe_a11y::url_filter::is_known_browser)
+            && window_name_owned
+                .as_deref()
+                .is_some_and(|title| window_filters.is_title_suggesting_blocked_url(title)));
+    if window_disallowed || url_disallowed {
         debug!(
-            "skipping capture: resolved browser URL did not pass policy on monitor {}",
+            "skipping capture: resolved window/URL matched exclusion policy on monitor {}",
             params.monitor_id
         );
         return Ok(CaptureOutput {
@@ -4354,13 +4362,11 @@ async fn do_capture(
             )
     };
 
-    // A URL allowlist and the opt-in focused-window mode both restrict pixels
-    // to a positively identified focused window. Preserve monitor dimensions
-    // so accessibility bounds, OCR boxes, and replay retain their coordinates.
-    // If the platform cannot provide trustworthy bounds, keep the allowed snapshot but
-    // suppress pixels and OCR for this frame rather than widening capture.
-    let scope_to_focused_window =
-        params.focused_window_screenshots || window_filters.has_url_allowlist();
+    // The opt-in focused-window mode restricts pixels to a focused window while
+    // preserving monitor dimensions for accessibility and OCR coordinates. URL
+    // allowlists govern confirmed browser URLs without masking other windows or
+    // suppressing frames when bounds are unavailable.
+    let scope_to_focused_window = params.focused_window_screenshots;
     let snapshot_image = snapshot_image.as_ref().filter(|_| !scope_to_focused_window);
     let (image, scoped_pixels_unverified) = apply_screenshot_scope(
         image,
@@ -4379,6 +4385,25 @@ async fn do_capture(
         ax_screenshot_coherent,
     );
 
+    // Keep structured AX data and metadata under the same policy as indexed text.
+    if params.pii_removal_scope == PiiRemovalScope::SecretsOnly {
+        let scope = params.pii_removal_scope;
+        for text in [
+            &mut app_name_owned,
+            &mut window_name_owned,
+            &mut browser_url_owned,
+            &mut document_path_owned,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            scope.redact_in_place(text);
+        }
+        if let Some(snapshot) = &mut tree_snapshot {
+            snapshot.redact_secrets();
+        }
+    }
+
     let ctx = OptionalDbCaptureContext {
         db: params.db,
         snapshot_writer: params.snapshot_writer,
@@ -4392,7 +4417,7 @@ async fn do_capture(
         document_path: document_path_owned.as_deref(),
         focused: true, // event-driven captures are always for the focused window
         capture_trigger: trigger.as_str(),
-        use_pii_removal: params.use_pii_removal,
+        pii_removal_scope: params.pii_removal_scope,
         languages: params.languages.to_vec(),
         elements_ref_frame_id,
         // A frame whose pixels were skipped for unknown exclusion state is
@@ -4429,7 +4454,7 @@ async fn do_capture(
                     result.app_name.clone(),
                     result.browser_url.clone(),
                     snapshot,
-                    params.use_pii_removal,
+                    params.pii_removal_scope == PiiRemovalScope::All,
                 ));
             }
             Some(_) => {
@@ -4805,7 +4830,7 @@ fn is_frame_corrupt(image: &image::DynamicImage) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn ledger_defaults_to_streaming_without_overriding_strict_capture_rules() {
+    fn ledger_defaults_to_streaming_across_window_and_url_policies() {
         let exclusions = WindowFilters::with_url_rules(&["Excluded".into()], &[], &[], &[]);
         #[cfg(target_os = "macos")]
         let supported = cidre::api::macos_available("14.0");
@@ -4819,14 +4844,20 @@ mod tests {
         assert!(!ledger_window_filters(&exclusions, true, false).streaming_mode());
         assert!(!ledger_window_filters(&exclusions, false, true).streaming_mode());
         let window_allowlist = WindowFilters::with_url_rules(&[], &["Allowed".into()], &[], &[]);
-        assert!(!ledger_window_filters(&window_allowlist, false, false).streaming_mode());
+        assert_eq!(
+            ledger_window_filters(&window_allowlist, false, false).streaming_mode(),
+            supported
+        );
         let url_policy = WindowFilters::with_url_rules(
             &[],
             &[],
             &[screenpipe_config::UrlRule::Legacy("example.com".into())],
             &[],
         );
-        assert!(!ledger_window_filters(&url_policy, false, false).streaming_mode());
+        assert_eq!(
+            ledger_window_filters(&url_policy, false, false).streaming_mode(),
+            supported
+        );
     }
 
     use super::*;
@@ -4976,9 +5007,17 @@ mod tests {
             redacted_focus_decision(&filters, allowed("PrivacyBlocked"), false),
             RedactedFocusDecision::Withhold
         );
+        for focus in [None, Some(Focus::NotFound)] {
+            assert_eq!(
+                redacted_focus_decision(&filters, focus.clone(), true),
+                RedactedFocusDecision::PixelsOnly
+            );
+            assert_eq!(
+                redacted_focus_decision(&filters, focus, false),
+                RedactedFocusDecision::Withhold
+            );
+        }
         for focus in [
-            None,
-            Some(Focus::NotFound),
             Some(Focus::Skipped(SkipReason::Incognito)),
             Some(Focus::Skipped(SkipReason::ExcludedApp)),
         ] {
@@ -4990,7 +5029,7 @@ mod tests {
     }
 
     #[test]
-    fn redacted_desktop_requires_verified_pixels_and_window_only_policy() {
+    fn redacted_desktop_preserves_verified_pixels_even_with_url_policies() {
         let filters = WindowFilters::new(&["PrivacyBlocked".into()], &[], &[]);
         let empty = WindowFilters::new(&[], &[], &[]);
         let mut config = screenpipe_a11y::tree::TreeWalkerConfig::default();
@@ -5007,14 +5046,18 @@ mod tests {
             &empty, &config, true, false
         ));
         config.ignored_urls = serde_json::from_str(r#"["private.example"]"#).unwrap();
-        assert!(!permits_redacted_desktop_without_focus(
+        assert!(permits_redacted_desktop_without_focus(
             &filters, &config, true, false
         ));
         config.ignored_urls.clear();
         config.included_urls = serde_json::from_str(r#"[{"domain":"work.example"}]"#).unwrap();
-        assert!(!permits_redacted_desktop_without_focus(
+        assert!(permits_redacted_desktop_without_focus(
             &filters, &config, true, false
         ));
+        assert_eq!(
+            redacted_focus_decision(&filters, None, true),
+            RedactedFocusDecision::PixelsOnly
+        );
     }
 
     #[test]
@@ -5027,7 +5070,7 @@ mod tests {
         let urls: Vec<screenpipe_config::DomainRule> =
             serde_json::from_str(r#"[{"domain":"work.example"}]"#).unwrap();
         let allowlist = WindowFilters::with_url_rules(&[], &[], &[], &urls);
-        assert!(!capture_can_seed_visual_comparer(&allowlist, false));
+        assert!(capture_can_seed_visual_comparer(&allowlist, false));
     }
 
     #[test]

@@ -20,7 +20,9 @@ import {
 import { cn } from "@/lib/utils";
 import { localFetch } from "@/lib/api";
 import { useGT } from "gt-react";
+import type { RecordingStorageWarning } from "@/lib/hooks/use-recording-storage";
 
+import type { RecordingAttention } from "@/lib/recording-attention";
 
 export interface RecordingDevice {
   name: string;
@@ -33,11 +35,9 @@ export interface RecordingDevice {
   id?: number;
 }
 
-import type { RecordingStorageWarning } from "@/lib/hooks/use-recording-storage";
-
-export type RecordingAttention = "connecting" | "disconnected" | "unavailable" | "screen-permission" | "screen-stalled" | "audio-stalled";
-
 interface RecordingStatusProps {
+  openRequested?: boolean;
+  onOpenRequestHandled?: () => void;
   attention?: RecordingAttention;
   storageWarning?: RecordingStorageWarning | null;
   storageChecking?: boolean;
@@ -97,10 +97,18 @@ export function RecordingStatus({
   onOpenRecordingSettings,
   onOpenScreenPermission,
   onRefreshDevices,
+  openRequested,
+  onOpenRequestHandled,
 }: RecordingStatusProps) {
 
   const ui = useGT();
   const [open, setOpen] = React.useState(false);
+  React.useEffect(() => {
+    if (openRequested) {
+      setOpen(true);
+      onOpenRequestHandled?.();
+    }
+  }, [openRequested, onOpenRequestHandled]);
   const [pauseLoading, setPauseLoading] = React.useState(false);
   const [refreshLoading, setRefreshLoading] = React.useState(false);
 
