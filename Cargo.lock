@@ -8787,7 +8787,7 @@ dependencies = [
 
 [[package]]
 name = "screenpipe-embed"
-version = "0.4.52"
+version = "0.4.60"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",

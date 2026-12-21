@@ -7463,8 +7463,7 @@ impl PipeManager {
                         if let (Some(ref store), Some(id)) = (&store_ref, exec_id) {
                             let _ = store.set_execution_running(id, None).await;
                         }
-                        let prompt =
-                            with_execution_identity(prompt, &pipe_name, exec_id, &trigger);
+                        let prompt = with_execution_identity(prompt, &pipe_name, exec_id, &trigger);
 
                         let shared_pid_for_kill = shared_pid.clone();
                         spawn_pid_watcher(
@@ -14208,8 +14207,10 @@ Run the scheduled task.
     fn test_execution_identity_follows_pipe_name() {
         // 2026-12-02: day-recap could not find its own execution id in a
         // truncated GET /pipes/day-recap response and skipped its email.
-        let header = "Run date: 2026-12-02\nPipe name: day-recap\n\nDo the work described above now.";
-        let prompt = with_execution_identity(header.to_string(), "day-recap", Some(11818), "scheduled");
+        let header =
+            "Run date: 2026-12-02\nPipe name: day-recap\n\nDo the work described above now.";
+        let prompt =
+            with_execution_identity(header.to_string(), "day-recap", Some(11818), "scheduled");
         assert_eq!(
             prompt,
             "Run date: 2026-12-02\nPipe name: day-recap\nExecution id: 11818\nTrigger: scheduled\n\nDo the work described above now."
