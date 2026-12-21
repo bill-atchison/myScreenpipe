@@ -493,7 +493,7 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
-    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use crate::raw_capture_ledger::tests::TEST_LOCK;
 
     #[tokio::test]
     async fn star_and_unstar_append_immediately_to_raw_ledger_without_sqlite_and_survive_reopen(

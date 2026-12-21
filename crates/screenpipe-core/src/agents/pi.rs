@@ -3368,7 +3368,7 @@ fn link_shared_dir(from: &Path, to: &Path) -> Result<()> {
     if std::os::windows::fs::symlink_dir(from, to).is_err() {
         // Symlinks need Developer Mode or admin; a junction does not. The
         // paths go in as env vars so no shell ever parses them.
-        let junction = std::process::Command::new("powershell")
+        let junction = crate::no_window::no_window_command("powershell")
             .args([
                 "-NoProfile",
                 "-NonInteractive",

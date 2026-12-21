@@ -1751,6 +1751,7 @@ mod tests {
             monitor_hosts_focus: true,
             ax_screenshot_coherent: true,
             focused_window_bounds: None,
+            stored_labels: None,
         };
 
         let result = paired_capture(&ctx, Some(&tree), None).await?;
@@ -1973,6 +1974,7 @@ mod tests {
                 monitor_hosts_focus: true,
                 ax_screenshot_coherent: true,
                 focused_window_bounds: None,
+                stored_labels: None,
             };
             let mut snapshot = make_snap(vec![AccessibilityTreeNode {
                 text: input.into(),
@@ -2084,7 +2086,7 @@ mod tests {
                 document_path: None,
                 focused: true,
                 capture_trigger: "click",
-                use_pii_removal: false,
+                pii_removal_scope: PiiRemovalScope::Disabled,
                 languages: vec![],
                 elements_ref_frame_id: None,
                 screenshot_disabled: false,

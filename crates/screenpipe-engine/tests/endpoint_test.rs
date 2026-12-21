@@ -467,8 +467,17 @@ mod tests {
         assert_eq!(unstar_resp.status(), StatusCode::OK);
 
         // Both star and unstar are already committed to raw_capture_ledger while SQLite is still locked.
-        let pending = screenpipe_core::raw_capture_ledger::pending().unwrap();
-        assert_eq!(pending.len(), 2);
+        // The spool is process-global and sibling tests star sessions in
+        // parallel, so count only this session's packages.
+        let pending = screenpipe_core::raw_capture_ledger::pending()
+            .unwrap()
+            .into_iter()
+            .filter(|item| {
+                let bytes = screenpipe_core::raw_capture_ledger::read(item).unwrap();
+                String::from_utf8_lossy(&bytes).contains(&id)
+            })
+            .count();
+        assert_eq!(pending, 2);
 
         // Release SQLite lock and verify independent background sync catches up.
         drop(held_writer);

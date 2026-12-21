@@ -1680,21 +1680,30 @@ thread_local! {
 /// Primary source: secrets store (`oauth:chatgpt` key in encrypted SQLite DB).
 /// Fallback: legacy `chatgpt-oauth.json` file for pre-migration installs.
 fn read_chatgpt_oauth_token() -> Option<String> {
+    // Tests count reads but must never open the real ~/.screenpipe secrets: on a
+    // machine running screenpipe that store exists and sync tests have no runtime.
     #[cfg(test)]
-    CHATGPT_TOKEN_READS.with(|reads| reads.set(reads.get() + 1));
-    // Try secrets store first (current path)
-    #[cfg(feature = "secrets")]
     {
-        if let Some(token) = read_chatgpt_token_from_secrets() {
-            return Some(token);
-        }
+        CHATGPT_TOKEN_READS.with(|reads| reads.set(reads.get() + 1));
+        None
     }
+    #[cfg(not(test))]
+    {
+        // Try secrets store first (current path)
+        #[cfg(feature = "secrets")]
+        {
+            if let Some(token) = read_chatgpt_token_from_secrets() {
+                return Some(token);
+            }
+        }
 
-    // Fallback: legacy file
-    read_chatgpt_token_from_legacy_file()
+        // Fallback: legacy file
+        read_chatgpt_token_from_legacy_file()
+    }
 }
 
 /// Read and refresh ChatGPT token from the legacy `chatgpt-oauth.json` file.
+#[cfg_attr(test, allow(dead_code))]
 fn read_chatgpt_token_from_legacy_file() -> Option<String> {
     let path = crate::paths::default_screenpipe_data_dir().join("chatgpt-oauth.json");
     let content = std::fs::read_to_string(&path).ok()?;
@@ -1732,6 +1741,7 @@ fn read_chatgpt_token_from_legacy_file() -> Option<String> {
 }
 
 /// Read and refresh ChatGPT token from the encrypted secrets store.
+#[cfg_attr(test, allow(dead_code))]
 #[cfg(feature = "secrets")]
 fn read_chatgpt_token_from_secrets() -> Option<String> {
     let data_dir = crate::paths::default_screenpipe_data_dir();

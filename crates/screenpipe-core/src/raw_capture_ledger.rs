@@ -376,10 +376,12 @@ fn sync_parent(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// The spool is process-global: every test in this crate that configures or
+    /// disables it must hold this one lock, or parallel tests swap it mid-run.
+    pub(crate) static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]
     async fn local_package_wakes_uploader_and_snapshot_flush_keeps_new_captures() -> Result<()> {

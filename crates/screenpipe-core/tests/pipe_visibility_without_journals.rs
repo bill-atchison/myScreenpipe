@@ -57,17 +57,26 @@ impl AgentExecutor for FixtureAgent {
 async fn all_run_paths_keep_live_output_and_history_without_raw_journals() {
     let temp = tempfile::tempdir().unwrap();
     let pipes = temp.path().join("pipes");
+    // Fork pipe guard (PERSONAL.md): pipes run only on Codex or a loopback local
+    // model, and integration tests build without the guard's cfg(test) bypass.
+    // The default preset is a loopback model on the workflow executor slot, which
+    // the fixture fills; the `pi` slot would rewrite the real ~/.pi config.
+    std::fs::write(
+        temp.path().join("store.bin"),
+        r#"{"settings":{"aiPresets":[{"id":"local","provider":"native-ollama","model":"test","url":"http://127.0.0.1:11434/v1","defaultPreset":true}]}}"#,
+    )
+    .unwrap();
     for name in ["direct", "background", "failed", "scheduled"] {
         let directory = pipes.join(name);
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(
             directory.join("pipe.md"),
-            format!("---\nschedule: {}\nagent: fixture\nmodel: test\nhistory: true\n---\nSave the result.\n", if name == "scheduled" { "every 1s" } else { "manual" }),
+            format!("---\nschedule: {}\nagent: workflow-mastra\nmodel: test\nhistory: true\n---\nSave the result.\n", if name == "scheduled" { "every 1s" } else { "manual" }),
         )
         .unwrap();
     }
     let executors: HashMap<String, Arc<dyn AgentExecutor>> = HashMap::from([(
-        "fixture".into(),
+        "workflow-mastra".into(),
         Arc::new(FixtureAgent) as Arc<dyn AgentExecutor>,
     )]);
     let mut manager = PipeManager::new(pipes.clone(), executors, None, 0);

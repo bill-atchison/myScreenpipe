@@ -4977,8 +4977,8 @@ async fn database_free_audio_process_detects_meetings_honors_ignore_list_and_str
             device::{AudioDevice, DeviceType},
             engine::AudioTranscriptionEngine,
         },
-        transcription::{deepgram::DeepgramTranscriptionConfig, stt::SAMPLE_RATE},
-        AudioInput,
+        transcription::stt::SAMPLE_RATE,
+        AudioInput, OpenAICompatibleConfig,
     };
     use screenpipe_core::raw_capture_ledger;
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
@@ -5009,25 +5009,11 @@ async fn database_free_audio_process_detects_meetings_honors_ignore_list_and_str
         "Database-free Zoom transcript for owner@example.com with password: sample-password";
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "results": {
-                "channels": [{
-                    "alternatives": [{
-                        "transcript": raw_text,
-                        "words": [
-                            {"word": "database-free", "punctuated_word": "Database-free", "start": 0.0, "end": 0.3, "speaker": 0, "confidence": 0.99},
-                            {"word": "zoom", "punctuated_word": "Zoom", "start": 0.3, "end": 0.4, "speaker": 0, "confidence": 0.99},
-                            {"word": "transcript", "punctuated_word": "transcript", "start": 0.4, "end": 0.6, "speaker": 0, "confidence": 0.99},
-                            {"word": "for", "punctuated_word": "for", "start": 0.6, "end": 0.7, "speaker": 0, "confidence": 0.99},
-                            {"word": "owner@example.com", "punctuated_word": "owner@example.com", "start": 0.7, "end": 0.85, "speaker": 0, "confidence": 0.99},
-                            {"word": "with", "punctuated_word": "with", "start": 0.85, "end": 0.9, "speaker": 0, "confidence": 0.99},
-                            {"word": "password", "punctuated_word": "password:", "start": 0.9, "end": 0.95, "speaker": 0, "confidence": 0.99},
-                            {"word": "sample-password", "punctuated_word": "sample-password", "start": 0.95, "end": 1.0, "speaker": 0, "confidence": 0.99}
-                        ]
-                    }]
-                }]
-            }
-        })))
+        // Fork rule (local_stt): Deepgram is rewritten to local Whisper, so the
+        // mock is a loopback OpenAI-compatible server.
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "text": raw_text })),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -5036,11 +5022,10 @@ async fn database_free_audio_process_detects_meetings_honors_ignore_list_and_str
     let mut manager = AudioManagerBuilder::new()
         .is_disabled(true)
         .audio_capture_mode(AudioCaptureMode::MeetingsOnly)
-        .transcription_engine(AudioTranscriptionEngine::Deepgram)
-        .deepgram_config(Some(DeepgramTranscriptionConfig {
-            endpoint: format!("{}/v1/listen", server.uri()),
-            auth_token: "test".into(),
-            auth_header_prefix: "Bearer",
+        .transcription_engine(AudioTranscriptionEngine::OpenAICompatible)
+        .openai_compatible_config(Some(OpenAICompatibleConfig {
+            endpoint: server.uri(),
+            ..Default::default()
         }))
         .output_path(media_dir.path().to_path_buf())
         .meeting_detector(detector.clone())
@@ -5163,8 +5148,7 @@ async fn database_free_audio_process_detects_meetings_honors_ignore_list_and_str
     let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     let entry: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     assert_eq!(header["context"]["device_name"], "Zoom Mic");
-    assert_eq!(header["context"]["diarization_provider"], "deepgram");
-    assert_eq!(entry["speaker"], "SPEAKER_00");
+    // Deepgram-only diarization fields don't apply to the local engine.
     assert_eq!(entry["payload"], raw_text);
 
     // 4. Auto-end / EndMeeting without database clears detector so post-meeting audio is dropped.
