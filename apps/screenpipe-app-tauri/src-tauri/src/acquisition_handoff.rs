@@ -557,9 +557,17 @@ mod tests {
         assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
     }
 
+    /// Tests that hit the same log callsites run one at a time: when a parallel
+    /// test reaches a callsite with no subscriber at the moment a capturing
+    /// test's subscriber registers, tracing can leave that callsite disabled
+    /// for the capture, and the expected log line is silently dropped.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    static XATTR_LOG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn linux_xattr_survives_rename_and_preserves_filename_compatibility() {
+        let _log_lock = XATTR_LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let grant = "12345678-1234-4234-8234-123456789012";
         let path = dir.path().join(format!("screenpipe-{grant}.AppImage"));
@@ -592,6 +600,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn linux_xattr_failures_survive_support_collection_and_rotation_without_grants() {
+        let _log_lock = XATTR_LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let current = dir.path().join("screenpipe-app.2026-11-02.log");
         let artifact = dir.path().join("private-person@example.com.AppImage");

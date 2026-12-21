@@ -2014,7 +2014,6 @@ const SHARED_PI_EXTENSION_FILES: &[&str] = &[
     "chat-control.ts",
     "context-usage.ts",
     "context-pruning.ts",
-    "tinfoil.ts",
     "mcp-bridge.ts",
     "save-artifact.ts",
     "live-views.ts",
@@ -7131,8 +7130,15 @@ printf '%s\n' '{"type":"agent_end"}'
         }
     }
 
+    /// Tests that hit the same log callsites run one at a time: when a parallel
+    /// test reaches a callsite with no subscriber at the moment a capturing
+    /// test's subscriber registers, tracing can leave that callsite disabled
+    /// for the capture, and the expected log line is silently dropped.
+    static MANAGED_PI_REPAIR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn managed_pi_repair_restores_missing_entrypoint_once() {
+        let _log_lock = MANAGED_PI_REPAIR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let repair = super::ManagedPiRepair::default();
         let lease = super::managed_package_lease(dir.path(), false).unwrap();
@@ -7140,23 +7146,46 @@ printf '%s\n' '{"type":"agent_end"}'
         assert!(deferred.unwrap_err().contains("repair is deferred"));
         drop(lease);
 
-        repair
-            .ensure(dir.path(), false, |reason| {
+        retry_while_lease_inherited(|| {
+            repair.ensure(dir.path(), false, |reason| {
                 assert!(reason.contains("missing Pi entrypoint"));
                 write_pi_package(dir.path());
                 write_pi_dependencies(dir.path());
                 Ok(())
             })
-            .unwrap();
-        repair
-            .ensure(dir.path(), false, |_| {
+        })
+        .unwrap();
+        retry_while_lease_inherited(|| {
+            repair.ensure(dir.path(), false, |_| {
                 panic!("healthy package needs no repair")
             })
-            .unwrap();
+        })
+        .unwrap();
+    }
+
+    /// A child process that a parallel test forks while our lease is open
+    /// holds a copy of the lock fd until it execs, so a just-dropped flock can
+    /// stay held for a moment. A lease that really leaks still fails after 2s.
+    fn retry_while_lease_inherited<T>(
+        mut attempt: impl FnMut() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match attempt() {
+                Err(error)
+                    if error.contains("in use by another agent")
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
     }
 
     #[test]
     fn managed_pi_repair_joins_an_in_progress_install() {
+        let _log_lock = MANAGED_PI_REPAIR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let package = dir.path();
         let repair = super::ManagedPiRepair::default();
@@ -7185,6 +7214,7 @@ printf '%s\n' '{"type":"agent_end"}'
 
     #[tokio::test]
     async fn managed_pi_repair_preserves_failure_and_recovery_in_support_report() {
+        let _log_lock = MANAGED_PI_REPAIR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let logs = dir.path().join("logs");
         let package = dir.path().join("pi-agent");
@@ -7488,6 +7518,10 @@ error: InstallFailed extracting tarball"#;
         } else {
             Command::new(&pi_path)
         };
+        // Same isolated agent dir as the app; ~/.pi/agent may lack the provider.
+        screenpipe_core::agents::pi::apply_pi_isolation_env(&mut |k, v| {
+            cmd.env(k, v);
+        });
         cmd.args([
             "--mode",
             "rpc",
@@ -8627,12 +8661,8 @@ error: InstallFailed extracting tarball"#;
                 "{file} must be seeded for every Pi harness, native and pi-acp"
             );
         }
-        let transport = std::fs::read_to_string(ext_dir.join("tinfoil.ts"))
-            .expect("read seeded Tinfoil extension");
-        assert!(!transport.contains("__SCREENPIPE_PI_PACKAGE_JSON__"));
-        assert!(transport.contains("package.json"));
-        assert!(ext_dir.join("lib/tinfoil-transport.ts").is_file());
-        assert!(ext_dir.join("lib/glm-protocol.ts").is_file());
+        // #7823 removed co-hosted GLM: the seeder now deletes the old entry point.
+        assert!(!ext_dir.join("tinfoil.ts").exists());
         assert!(
             super::SHARED_PI_EXTENSION_FILES.contains(&"context-usage.ts"),
             "context-usage must stay in the shared set so pi-acp keeps the breakdown"

@@ -486,7 +486,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("auth.json");
-        std::fs::write(&file, r#"{"providers":{"screenpipe":{"apiKey":"token"}}}"#).unwrap();
+        // auth.json shape (top-level provider), so the scrub actually rewrites it.
+        std::fs::write(&file, r#"{"screenpipe":{"type":"api_key","key":"token"}}"#).unwrap();
         // Give it world-readable permissions first
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
 

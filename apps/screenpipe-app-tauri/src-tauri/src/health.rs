@@ -2319,7 +2319,7 @@ async fn check_health(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[cfg(feature = "enterprise-support")]
     #[test]
     fn recording_policy_requirements_are_independent_of_health_and_accept_no_invalid_fallback() {
@@ -3340,7 +3340,8 @@ mod tests {
                 overlay_failure_detail(status, failures, simulated),
                 expected
             );
-            assert!(expected.len() <= 49, "tooltip detail must stay brief");
+            // 52: the manual screen-capture recovery copy (#6490) is the longest.
+            assert!(expected.len() <= 52, "tooltip detail must stay brief");
             assert!(!expected.contains('/'), "tooltip must never expose a path");
         }
     }
@@ -4329,7 +4330,7 @@ mod tests {
     // ─────────────────────────────────────────────────────────────────────────
 
     use std::sync::Mutex as StdMutex;
-    static BOOT_PHASE_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+    pub(crate) static BOOT_PHASE_TEST_LOCK: StdMutex<()> = StdMutex::new(());
 
     fn with_boot_phase<F: FnOnce()>(phase: &str, body: F) {
         let _guard = BOOT_PHASE_TEST_LOCK

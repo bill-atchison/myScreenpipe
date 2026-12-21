@@ -551,8 +551,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn scheduled_image_backfill_continues_before_idle_interval() {
-        let _env = super::super::tests::ENV_LOCK.lock().unwrap();
-        let _guard = crate::enterprise_policy::sync_streams_test_lock();
+        let _env = crate::enterprise_policy::sync_streams_test_lock();
         let _restore = super::super::tests::RestoreDefaultSyncStreams;
         crate::enterprise_policy::set_sync_streams(
             true,

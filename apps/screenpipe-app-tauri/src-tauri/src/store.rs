@@ -5851,12 +5851,14 @@ mod tests {
     #[test]
     fn new_store_marks_remote_control_preferences_as_inherited() {
         let store = SettingsStore::default();
+        // 47504dff7 turned structured app context on for everyone, so a new
+        // store records it as chosen rather than inherited.
         assert_eq!(
             store
                 .extra
                 .get("remoteControlPreferences")
                 .and_then(|preferences| preferences.get("semanticContext")),
-            Some(&Value::Null),
+            Some(&Value::Bool(true)),
         );
         assert_eq!(
             store

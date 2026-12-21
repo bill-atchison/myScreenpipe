@@ -162,6 +162,7 @@ mod tests {
 
     #[test]
     fn device_config_url_layers() {
+        let _env_lock = crate::enterprise_policy::sync_streams_test_lock();
         // NB: env-var cases are covered implicitly by running serially in
         // one test to avoid cross-test env pollution (repo convention).
         let prior = std::env::var("SCREENPIPE_ENTERPRISE_DEVICE_CONFIG_URL").ok();

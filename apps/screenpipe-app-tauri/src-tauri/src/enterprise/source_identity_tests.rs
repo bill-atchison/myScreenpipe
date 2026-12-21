@@ -249,7 +249,7 @@ async fn unavailable_migration_keeps_existing_uploads_working_but_blocks_a_reset
 
 #[tokio::test]
 async fn deferred_migration_still_rejects_database_replacement_during_a_batch() {
-    let _env_lock = super::tests::ENV_LOCK.lock().unwrap();
+    let _env_lock = crate::enterprise_policy::sync_streams_test_lock();
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(&server, &dir);
@@ -274,7 +274,7 @@ async fn deferred_migration_still_rejects_database_replacement_during_a_batch() 
 
 #[tokio::test]
 async fn reset_changes_upload_namespace_and_cursor_but_preserves_device_identity() {
-    let _env_lock = super::tests::ENV_LOCK.lock().unwrap();
+    let _env_lock = crate::enterprise_policy::sync_streams_test_lock();
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&server, &dir);
@@ -333,7 +333,7 @@ async fn reset_changes_upload_namespace_and_cursor_but_preserves_device_identity
 
 #[tokio::test]
 async fn old_control_plane_cannot_accept_new_source_uploads_without_registration() {
-    let _env_lock = super::tests::ENV_LOCK.lock().unwrap();
+    let _env_lock = crate::enterprise_policy::sync_streams_test_lock();
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&server, &dir);
@@ -356,7 +356,7 @@ async fn old_control_plane_cannot_accept_new_source_uploads_without_registration
 
 #[tokio::test]
 async fn database_replaced_during_fetch_is_not_uploaded_under_the_previous_source() {
-    let _env_lock = super::tests::ENV_LOCK.lock().unwrap();
+    let _env_lock = crate::enterprise_policy::sync_streams_test_lock();
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&server, &dir);

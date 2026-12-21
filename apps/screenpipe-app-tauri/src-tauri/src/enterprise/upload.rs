@@ -748,6 +748,7 @@ mod tests {
 
     #[tokio::test]
     async fn mode_resolve_never_forwards_license_headers_across_redirects() {
+        let _env_lock = crate::enterprise_policy::sync_streams_test_lock();
         let source = wiremock::MockServer::start().await;
         let target = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -785,6 +786,7 @@ mod tests {
 
     #[tokio::test]
     async fn policy_managed_direct_uploads_complete_without_mdm_environment() {
+        let _env_lock = crate::enterprise_policy::sync_streams_test_lock();
         let _environment = UploadEnvironment::clear();
         for desired_mode in [
             "direct_upload_readable",
@@ -877,6 +879,7 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_mdm_override_without_pin_preserves_configuration_cause() {
+        let _env_lock = crate::enterprise_policy::sync_streams_test_lock();
         let _environment = UploadEnvironment::clear();
         for mode in [
             "direct_upload_readable",
@@ -901,6 +904,7 @@ mod tests {
 
     #[tokio::test]
     async fn mode_resolve_surfaces_rejected_saved_key_for_account_recovery() {
+        let _env_lock = crate::enterprise_policy::sync_streams_test_lock();
         for status in [401, 403] {
             let server = wiremock::MockServer::start().await;
             wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -925,6 +929,7 @@ mod tests {
 
     #[tokio::test]
     async fn mode_resolve_keeps_transient_control_plane_failures_fail_closed() {
+        let _env_lock = crate::enterprise_policy::sync_streams_test_lock();
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
@@ -1086,6 +1091,7 @@ mod tests {
 
     #[test]
     fn pinned_hosts_env_parsing_handles_lists_and_absence() {
+        let _env_lock = crate::enterprise_policy::sync_streams_test_lock();
         let prior = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS").ok();
         let prior_legacy = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_DESTINATION_HOST").ok();
 
@@ -1128,6 +1134,7 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_rollout_destination_pin_is_enforced_through_upload_completion() {
+        let _env_lock = crate::enterprise_policy::sync_streams_test_lock();
         let _environment = UploadEnvironment::clear();
         let server = wiremock::MockServer::start().await;
         std::env::set_var(
@@ -1234,6 +1241,7 @@ mod tests {
 
     #[test]
     fn direct_upload_fails_closed_without_pin_and_allows_explicit_escape_hatch() {
+        let _env_lock = crate::enterprise_policy::sync_streams_test_lock();
         let prior_pin = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS").ok();
         let prior_allow = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_ALLOW_UNPINNED").ok();
 
@@ -1277,6 +1285,7 @@ mod tests {
 
     #[test]
     fn from_env_direct_mode_refuses_to_start_without_pin() {
+        let _env_lock = crate::enterprise_policy::sync_streams_test_lock();
         let prior_pin = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_PINNED_HOSTS").ok();
         let prior_allow = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_ALLOW_UNPINNED").ok();
         let prior_mode = std::env::var("SCREENPIPE_ENTERPRISE_UPLOAD_MODE").ok();

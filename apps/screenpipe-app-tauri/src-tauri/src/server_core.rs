@@ -1661,6 +1661,10 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_storage_failure_survives_restart_and_support_redaction() {
+        // These drive startup code that writes the process-wide boot phase.
+        let _boot_phase = crate::health::tests::BOOT_PHASE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().unwrap();
         // Prevent the fresh initializer from creating its generation directory.
         std::fs::write(root.path().join("storage"), b"not a directory").unwrap();
@@ -1699,6 +1703,10 @@ mod tests {
 
     #[tokio::test]
     async fn failed_privacy_setup_releases_owner_and_preserves_recordings() {
+        // These drive startup code that writes the process-wide boot phase.
+        let _boot_phase = crate::health::tests::BOOT_PHASE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().unwrap();
         let db = Arc::new(
             DatabaseManager::new_hybrid(root.path(), Default::default(), Default::default())
@@ -1776,6 +1784,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn recovery_lock_decision_survives_restart_and_support_redaction() {
+        // These drive startup code that writes the process-wide boot phase.
+        let _boot_phase = crate::health::tests::BOOT_PHASE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         const CHILD_ROOT: &str = "SCREENPIPE_TEST_FOREIGN_LOCK_RESTART";
         if let Some(root) = std::env::var_os(CHILD_ROOT) {
             let error = prepare_database_startup(std::path::Path::new(&root))

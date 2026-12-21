@@ -881,7 +881,9 @@ pub fn is_tray_hidden() -> bool {
     )
 }
 
-/// Serializes tests that read or mutate `SYNC_STREAMS`. Cargo runs tests in
+/// Serializes tests that read or mutate `SYNC_STREAMS` or the
+/// `SCREENPIPE_ENTERPRISE_*` env vars (upload-mode resolution reads them, so
+/// one lock covers both and nesting two locks cannot deadlock). Cargo runs tests in
 /// parallel within a binary by default, and the static here is shared with the
 /// `enterprise_sync::run_one_sync` test mod — two tests racing on a global
 /// will flake. Acquire this guard for the full duration of the test, including

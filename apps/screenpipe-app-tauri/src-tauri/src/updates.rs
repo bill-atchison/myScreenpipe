@@ -2705,8 +2705,8 @@ pub(crate) mod tests {
 
     #[test]
     fn personal_build_disables_updates_even_when_policy_forces_them() {
-        // Forced auto-update is resolved after this gate, so it cannot re-enable.
-        assert!(resolve_auto_update_enabled(false, true, false));
+        // check_for_updates and the auto-update paths call this gate before any
+        // settings or enterprise-policy read, so a forced policy cannot re-enable.
         assert!(updates_disabled(true));
         assert!(!updates_disabled(false));
     }
@@ -3035,12 +3035,13 @@ pub(crate) mod tests {
     // frontend string-match path can't drift.
     use crate::health::{set_boot_error, set_boot_phase};
 
-    /// The boot phase is a process-wide global; the gate tests below each
-    /// set it, await the gate (up to 1s for the pending case), and reset it.
-    /// Without serialization the parallel test runner interleaves them and
-    /// one test's phase write leaks into another's gate wait (same class as
-    /// the sleep_monitor de-flake, #4795).
-    static BOOT_PHASE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // The boot phase is a process-wide global; the gate tests below each
+    // set it, await the gate (up to 1s for the pending case), and reset it.
+    // Without serialization the parallel test runner interleaves them and
+    // one test's phase write leaks into another's gate wait (same class as
+    // the sleep_monitor de-flake, #4795). health's tests write the same
+    // global, so both modules must share one lock.
+    use crate::health::tests::BOOT_PHASE_TEST_LOCK;
 
     #[tokio::test]
     async fn await_safe_restart_returns_proceed_when_boot_ready() {

@@ -3876,14 +3876,27 @@ mod imp {
                     drop(db);
                     // Reopen an existing logical root through the normal
                     // startup path; new_hybrid initializes an empty root.
-                    let db = Arc::new(
-                        screenpipe_db::DatabaseManager::new(
+                    // A child that a parallel test forks keeps a copy of the
+                    // just-closed `.owner` flock fd until it execs; a real leak
+                    // still fails after 2s.
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    let db = loop {
+                        match screenpipe_db::DatabaseManager::new(
                             dir.path().join("db.sqlite").to_str().unwrap(),
                             Default::default(),
                         )
                         .await
-                        .unwrap(),
-                    );
+                        {
+                            Err(error)
+                                if error.to_string().contains("another process owns")
+                                    && std::time::Instant::now() < deadline =>
+                            {
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            }
+                            result => break Arc::new(result.unwrap()),
+                        }
+                    };
                     let capture = db
                         .frame_payloads(&[3], screenpipe_db::storage::Projection::All)
                         .await
@@ -4226,6 +4239,7 @@ mod imp {
         }
         #[tokio::test]
         async fn export_upload_filters_deleted_rows_and_refreshes_redactions() {
+            let _streams = crate::enterprise_policy::sync_streams_test_lock();
             use super::{AudioRow, EnterpriseSyncError, FrameRow, LocalApiClient, StorageExport};
             use crate::enterprise::sync::{self, ExportFilter};
             use std::sync::Arc;

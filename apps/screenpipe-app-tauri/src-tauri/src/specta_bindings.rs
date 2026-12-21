@@ -46,12 +46,9 @@ pub fn export_typescript_bindings_with(
 
     let content = std::fs::read_to_string(path)
         .map_err(|error| format!("failed to read exported TypeScript bindings: {error}"))?;
-    let normalized = content
-        .lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
+    let mut lines = content.lines().map(str::trim_end).collect::<Vec<_>>();
+    sort_constants_block(&mut lines);
+    let normalized = lines.join("\n") + "\n";
     let normalized = format!(
         "{}{}",
         GENERATED_SOURCE_HEADER,
@@ -59,6 +56,26 @@ pub fn export_typescript_bindings_with(
     );
     std::fs::write(path, normalized)
         .map_err(|error| format!("failed to normalize exported TypeScript bindings: {error}"))
+}
+
+/// tauri-specta keeps constants in a `HashMap`, so their export order changes
+/// between runs and the checked-in file would drift on every regeneration.
+fn sort_constants_block(lines: &mut [&str]) {
+    let Some(marker) = lines
+        .iter()
+        .position(|line| *line == "/** user-defined constants **/")
+    else {
+        return;
+    };
+    let start = lines[marker + 1..]
+        .iter()
+        .position(|line| !line.is_empty())
+        .map_or(lines.len(), |offset| marker + 1 + offset);
+    let len = lines[start..]
+        .iter()
+        .take_while(|line| line.starts_with("export const "))
+        .count();
+    lines[start..start + len].sort_unstable();
 }
 
 #[cfg(test)]
@@ -105,6 +122,27 @@ mod tests {
         let dir = env::temp_dir().join("screenpipe-tauri-specta");
         let _ = std::fs::create_dir_all(&dir);
         dir.join(name)
+    }
+
+    #[test]
+    fn constants_block_is_sorted() {
+        let mut lines = vec![
+            "/** user-defined constants **/",
+            "",
+            "export const MAX = 2 as const;",
+            "export const DEFAULT = 1 as const;",
+            "",
+            "export const unrelated = 0;",
+        ];
+        sort_constants_block(&mut lines);
+        assert_eq!(
+            lines[2..4],
+            [
+                "export const DEFAULT = 1 as const;",
+                "export const MAX = 2 as const;"
+            ]
+        );
+        assert_eq!(lines[5], "export const unrelated = 0;");
     }
 
     /// Exports bindings to the checked-in file when `UPDATE_TAURI_BINDINGS=1`.
