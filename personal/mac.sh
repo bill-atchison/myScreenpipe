@@ -192,6 +192,9 @@ case "$cmd" in
       fi
       echo \"installed \$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' /Applications/screenpipe.app/Contents/Info.plist), signed with: \$id\"
       rm -rf \"\$prev\"
+      # Launchpad lists any .app Spotlight indexes, so the build output shows up as a second
+      # screenpipe; trash it (recoverable) now that /Applications holds the installed copy.
+      mv \"\$new\" ~/.Trash/\"screenpipe-build-output-\$(date +%Y%m%d-%H%M%S).app\"
     "
     ;;
   status)
