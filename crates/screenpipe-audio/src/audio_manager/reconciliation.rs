@@ -3501,7 +3501,6 @@ mod tests {
     #[tokio::test]
     async fn reconciliation_appends_unredacted_transcript_and_speaker_metadata_before_sqlite_pii_redaction(
     ) {
-        use crate::transcription::deepgram::DeepgramTranscriptionConfig;
         use screenpipe_core::raw_capture_ledger as ledger;
         use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
@@ -3527,22 +3526,11 @@ mod tests {
         let raw_text = "Email jane@example.com with password: sample-password";
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "results": {
-                    "channels": [{
-                        "alternatives": [{
-                            "transcript": raw_text,
-                            "words": [
-                                {"word": "email", "punctuated_word": "Email", "start": 0.0, "end": 0.2, "speaker": 1, "confidence": 0.97},
-                                {"word": "jane@example.com", "punctuated_word": "jane@example.com", "start": 0.2, "end": 0.5, "speaker": 1, "confidence": 0.97},
-                                {"word": "with", "punctuated_word": "with", "start": 0.5, "end": 0.6, "speaker": 1, "confidence": 0.97},
-                                {"word": "password", "punctuated_word": "password:", "start": 0.6, "end": 0.8, "speaker": 1, "confidence": 0.97},
-                                {"word": "sample-password", "punctuated_word": "sample-password", "start": 0.8, "end": 1.0, "speaker": 1, "confidence": 0.97}
-                            ]
-                        }]
-                    }]
-                }
-            })))
+            // Fork rule (local_stt): Deepgram is rewritten to local Whisper, so the
+            // mock is a loopback OpenAI-compatible server.
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "text": raw_text })),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -3563,13 +3551,12 @@ mod tests {
             .unwrap();
 
         let engine = TranscriptionEngine::new(
-            Arc::new(AudioTranscriptionEngine::Deepgram),
-            Some(DeepgramTranscriptionConfig {
-                endpoint: format!("{}/v1/listen", server.uri()),
-                auth_token: "test".into(),
-                auth_header_prefix: "Bearer",
-            }),
+            Arc::new(AudioTranscriptionEngine::OpenAICompatible),
             None,
+            Some(crate::OpenAICompatibleConfig {
+                endpoint: server.uri(),
+                ..Default::default()
+            }),
             Vec::new(),
             Vec::new(),
         )
@@ -3580,7 +3567,7 @@ mod tests {
             &db,
             &engine,
             None,
-            Arc::new(AudioTranscriptionEngine::Deepgram),
+            Arc::new(AudioTranscriptionEngine::OpenAICompatible),
             None,
             Some(tmp.path()),
             None,
@@ -3596,8 +3583,8 @@ mod tests {
         let mut lines = raw_pkg.lines();
         let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
         let entry: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-        assert_eq!(header["context"]["diarization_provider"], "deepgram");
-        assert_eq!(entry["speaker"], "SPEAKER_01");
+        // Deepgram-only diarization fields don't apply to the local engine.
+        assert_eq!(header["format"], "screenpipe.raw-capture-ledger");
         assert_eq!(
             entry["payload"], raw_text,
             "raw capture ledger must remain unredacted even under SecretsOnly"
