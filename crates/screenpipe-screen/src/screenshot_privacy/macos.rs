@@ -306,6 +306,9 @@ async fn produce(id: u32, slot: Arc<super::stream::Slot>, producer: Arc<Producer
             super::stream::suspend(&slot);
             Err(error)
         } else {
+            // Every attempt's outer deadline is at least this late: it is
+            // set after admission and shared by scene-change retries.
+            let frame_deadline = tokio::time::Instant::now() + DEADLINE;
             tokio::select! {
                 biased;
                 _ = &mut cancelled => break,
@@ -313,7 +316,9 @@ async fn produce(id: u32, slot: Arc<super::stream::Slot>, producer: Arc<Producer
                     let slot = slot.clone();
                     let policy = producer.policy.borrow().clone();
                     let producer = producer.clone();
-                    move || async move { prepare(id, policy, &slot, &producer).await }
+                    move || async move {
+                        prepare(id, policy, &slot, &producer, frame_deadline).await
+                    }
                 }) => result,
             }
         };
@@ -1074,16 +1079,26 @@ enum Step {
 /// stream omitted, never a requested one: an older filter's frame still
 /// contains those surfaces and is masked. `coverage` gives, per surface index,
 /// the visible (alpha) bounds of a sampled overlay mask such as the Dock's;
-/// `None` there means fully transparent.
+/// `None` there means fully transparent. `unavailable` lists allowed surfaces
+/// this stream omits whose own pixels could not be sampled: they stay as the
+/// stream shows them (black, correct pixels above), adding no mask and no
+/// restoration, and count as black beneath excluded omitted surfaces.
+#[allow(clippy::too_many_arguments)]
 fn redaction_plan(
     surfaces: &[Surface],
     allowed: &[bool],
     omitted: &[(u32, i32)],
     coverage: &[(usize, Option<super::scene::Rect>)],
+    unavailable: &[usize],
     display: cidre::cg::Rect,
     width: u32,
     height: u32,
 ) -> Vec<Step> {
+    let mut visible = allowed.to_vec();
+    for &index in unavailable {
+        visible[index] = false;
+    }
+    let allowed = &visible[..];
     let bounds = super::scene::Rect {
         x: 0,
         y: 0,
@@ -1095,7 +1110,9 @@ fn redaction_plan(
     for (index, (surface, ok)) in surfaces.iter().zip(allowed).enumerate() {
         let rect = output_rect(surface, display, width, height);
         let in_stream = !omitted.contains(&(surface.id, surface.pid));
-        plan.push(if *ok && !in_stream {
+        plan.push(if !in_stream && unavailable.contains(&index) {
+            Step::Omitted
+        } else if *ok && !in_stream {
             if let Some(clipped) = rect.intersection(bounds) {
                 redacted.push(clipped);
             }
@@ -1186,9 +1203,12 @@ impl Drop for PendingOmission {
 /// plan masks whatever that stream contains. A change of omitted surfaces
 /// starts off the frame path and is promoted only after its first usable
 /// frame, so a failed, slow or stalled change never delays this frame.
+/// `content` is this frame's admitted enumeration; the replacement resolves
+/// against it instead of holding admission for one of its own.
 async fn omitting_source(
     id: u32,
     slot: &Arc<super::stream::Slot>,
+    content: &sc::ShareableContent,
     filter: &sc::ContentFilter,
     geometry: super::stream::DisplayGeometry,
 ) -> anyhow::Result<Arc<super::stream::NativeStream>> {
@@ -1201,7 +1221,7 @@ async fn omitting_source(
         Instant::now(),
     );
     if let OmitChoice::Attempt(wanted) = choice {
-        let (slot, replacing) = (slot.clone(), current.clone());
+        let (slot, replacing, content) = (slot.clone(), current.clone(), content.retained());
         let runtime = tokio::runtime::Handle::current();
         // ScreenCaptureKit objects stay on this worker and its autorelease pool.
         tokio::task::spawn_blocking(move || {
@@ -1210,7 +1230,7 @@ async fn omitting_source(
                 runtime.block_on(async {
                     let replaced = tokio::time::timeout(
                         OMIT_START_DEADLINE,
-                        replace_omitting(id, &slot, &replacing, wanted),
+                        replace_omitting(id, &slot, &content, &replacing, wanted),
                     )
                     .await
                     .unwrap_or_else(|_| {
@@ -1231,12 +1251,10 @@ async fn omitting_source(
 async fn replace_omitting(
     id: u32,
     slot: &Arc<super::stream::Slot>,
+    content: &sc::ShareableContent,
     replacing: &Arc<super::stream::NativeStream>,
     wanted: Vec<(u32, i32)>,
 ) -> anyhow::Result<bool> {
-    let content = crate::capture_access::content()
-        .await
-        .map_err(|e| anyhow!("omission window enumeration: {e:?}"))?;
     let windows: Vec<_> = content
         .windows()
         .iter()
@@ -1246,21 +1264,112 @@ async fn replace_omitting(
         })
         .map(|w| w.retained())
         .collect();
-    let mut omitted: Vec<_> = windows
-        .iter()
-        .map(|w| (w.id(), w.owning_app().map_or(0, |a| a.process_id())))
-        .collect();
-    omitted.sort_unstable();
+    let omitted = resolved_omission(
+        &wanted,
+        windows
+            .iter()
+            .map(|w| (w.id(), w.owning_app().map_or(0, |a| a.process_id())))
+            .collect(),
+    )?;
     let (filter, geometry) =
-        display_configuration(id, &content, &ns::Array::from_slice_retained(&windows))?;
+        display_configuration(id, content, &ns::Array::from_slice_retained(&windows))?;
     ensure!(
         geometry == replacing.geometry,
         "display geometry changed during omission change"
     );
-    let candidate = super::stream::start(slot, &filter, geometry, omitted).await?;
+    let candidate = super::stream::start(slot, &filter, geometry, omitted, Some(replacing)).await?;
     // Promote only a source that has produced a usable frame.
     super::stream::frame(slot, &candidate).await?;
     Ok(super::stream::promote(slot, candidate, replacing))
+}
+
+/// The omission set a replacement may use: exactly the requested surfaces.
+/// A partial filter would restart the stream for nothing or leave surfaces in
+/// it that every frame then masks, recapturing each window above; keep the
+/// live stream instead and let the failure be spaced like any other.
+fn resolved_omission(
+    wanted: &[(u32, i32)],
+    mut found: Vec<(u32, i32)>,
+) -> anyhow::Result<Vec<(u32, i32)>> {
+    found.sort_unstable();
+    found.dedup();
+    ensure!(
+        found == wanted,
+        "resolved {} of {} surfaces to omit",
+        found.len(),
+        wanted.len()
+    );
+    Ok(found)
+}
+
+// Sampling allowed surfaces a stream omits shares the frame's deadline. One
+// that has not answered by then is left as the stream shows it.
+const REINSTATE_BUDGET: Duration = Duration::from_secs(1);
+// Frame time kept for the required work after reinstatement: restoration,
+// Dock masks and the closing scene and window revalidation.
+const REINSTATE_RESERVE: Duration = Duration::from_millis(1500);
+
+/// When optional reinstatement sampling must end, within `frame_deadline`.
+fn reinstate_by(
+    now: tokio::time::Instant,
+    frame_deadline: tokio::time::Instant,
+) -> tokio::time::Instant {
+    (now + REINSTATE_BUDGET).min(
+        frame_deadline
+            .checked_sub(REINSTATE_RESERVE)
+            .unwrap_or(now)
+            .max(now),
+    )
+}
+
+/// Sample `indices` until `by`. Returns the samples and the indices whose
+/// sample failed or did not finish in time.
+async fn sample_until<T, Fut>(
+    indices: Vec<usize>,
+    by: tokio::time::Instant,
+    mut sample: impl FnMut(usize) -> Fut,
+) -> (Vec<(usize, T)>, Vec<usize>)
+where
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    let (mut sampled, mut unavailable) = (Vec::new(), Vec::new());
+    for index in indices {
+        // Out of time: issue no native capture at all.
+        if tokio::time::Instant::now() >= by {
+            warn_reinstatement_unavailable(&anyhow!("no frame time left to sample"));
+            unavailable.push(index);
+            continue;
+        }
+        match tokio::time::timeout_at(by, sample(index)).await {
+            Ok(Ok(value)) => sampled.push((index, value)),
+            Ok(Err(error)) => {
+                warn_reinstatement_unavailable(&error);
+                unavailable.push(index);
+            }
+            Err(_) => {
+                warn_reinstatement_unavailable(&anyhow!("exceeded {REINSTATE_BUDGET:?}"));
+                unavailable.push(index);
+            }
+        }
+    }
+    (sampled, unavailable)
+}
+
+/// At most one warning a minute for unavailable reinstatements.
+fn warn_reinstatement_unavailable(error: &anyhow::Error) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let last = LAST.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 60
+        && LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::warn!(%error, screenshot_outcome = "reinstate_fallback",
+            "allowed background surface left black until a stream containing it is live");
+    }
 }
 
 /// Output-pixel bounds of every visible (alpha > 0) pixel of a sampled layer
@@ -1576,11 +1685,13 @@ async fn prepare_streaming(
     ))
 }
 
+/// `frame_deadline` is no later than the capture deadline this frame runs under.
 async fn prepare(
     id: u32,
     policy: Arc<Policy>,
     stream_slot: &Arc<super::stream::Slot>,
     producer: &Producer,
+    frame_deadline: tokio::time::Instant,
 ) -> anyhow::Result<PreparedFrame> {
     let filters = &policy.filters;
     let sources = policy.sources;
@@ -1600,7 +1711,7 @@ async fn prepare(
     let available = content.windows();
     // Start capture before collecting privacy metadata. A failed scene lookup
     // may delay redaction, but cannot prevent the display source from running.
-    let native_source = omitting_source(id, stream_slot, &filter, geometry).await?;
+    let native_source = omitting_source(id, stream_slot, &content, &filter, geometry).await?;
     let before = snapshot(frame)?;
     let native = |surface: &Surface| {
         available.iter().find(|w| {
@@ -1704,11 +1815,42 @@ async fn prepare(
         .iter()
         .map(|(at, visible, _)| (*at, *visible))
         .collect();
+    // Sample allowed surfaces this stream omits before planning. One that
+    // cannot be sampled in time never withholds the frame; see `redaction_plan`.
+    let omitted_allowed: Vec<_> = (0..before.len())
+        .filter(|&index| {
+            allowed[index]
+                && native_source
+                    .omitted
+                    .contains(&(before[index].id, before[index].pid))
+        })
+        .collect();
+    let (reinstated, unavailable) = sample_until(
+        omitted_allowed,
+        reinstate_by(tokio::time::Instant::now(), frame_deadline),
+        |index| {
+            let surface = &before[index];
+            let rect = output_rect(surface, frame, width as u32, height as u32);
+            let window = native(surface);
+            async move {
+                let window =
+                    window.ok_or_else(|| anyhow!("omitted surface is no longer shareable"))?;
+                let filter = sc::ContentFilter::with_desktop_independent_window(window);
+                sample_window_layer(&filter, rect.width as usize, rect.height as usize).await
+            }
+        },
+    )
+    .await;
+    for (_, pixels) in &reinstated {
+        captured_at = captured_at.max(pixels.captured_at);
+        native_timestamp &= pixels.native_timestamp;
+    }
     let plan = redaction_plan(
         &before,
         &allowed,
         &native_source.omitted,
         &coverage,
+        &unavailable,
         frame,
         width as u32,
         height as u32,
@@ -1722,10 +1864,12 @@ async fn prepare(
             } else {
                 operations.push(Draw::Black(rect));
             }
-        } else if *step == Step::Restore || *step == Step::Reinstate {
-            if *step == Step::Reinstate {
+        } else if *step == Step::Reinstate {
+            if let Some((_, pixels)) = reinstated.iter().find(|(at, _)| *at == index) {
                 operations.push(Draw::Black(rect));
+                operations.push(Draw::Restore(rect, pixels.clone()));
             }
+        } else if *step == Step::Restore {
             // Restore only the affected part of an allowed foreground surface.
             // Capturing its native pixels preserves translucent corners without
             // revealing excluded pixels or repainting unrelated foreground UI.
@@ -2164,7 +2308,7 @@ mod tests {
     }
 
     fn plan_for(surfaces: &[Surface], allowed: &[bool], omitted: &[(u32, i32)]) -> Vec<Step> {
-        redaction_plan(surfaces, allowed, omitted, &[], DISPLAY, 1600, 1000)
+        redaction_plan(surfaces, allowed, omitted, &[], &[], DISPLAY, 1600, 1000)
     }
 
     fn omitted_ids(surfaces: &[Surface], allowed: &[bool]) -> Vec<(u32, i32)> {
@@ -2337,7 +2481,7 @@ mod tests {
             height: 80,
         };
         let plan = |coverage: &[(usize, Option<super::super::scene::Rect>)]| {
-            redaction_plan(&surfaces, &allowed, &[], coverage, DISPLAY, 1600, 1000)
+            redaction_plan(&surfaces, &allowed, &[], coverage, &[], DISPLAY, 1600, 1000)
         };
         assert_eq!(
             plan(&[(1, Some(visible))]),
@@ -2435,6 +2579,109 @@ mod tests {
         assert_eq!(
             plan_for(&surfaces, &allowed, &omitted),
             [Step::Keep, Step::Reinstate, Step::Mask, Step::Restore]
+        );
+    }
+
+    #[test]
+    fn failed_reinstatement_sample_still_plans_the_frame_without_revealing() {
+        let surfaces = vec![
+            at(
+                surface("Window Server", "Display 1 Backstop"),
+                1,
+                0.0,
+                1600.0,
+                -2147483626,
+            ),
+            at(surface("Wallpaper", ""), 2, 0.0, 1600.0, -2147483625),
+            at(surface("Dock", "Wallpaper-"), 3, 0.0, 1600.0, -2147483624),
+            at(surface("TextEdit", "Notes"), 4, 100.0, 700.0, 0),
+        ];
+        let allowed = [true, true, false, true];
+        let omitted = [(2, 123), (3, 123)];
+        let plan = |allowed: &[bool], omitted: &[(u32, i32)]| {
+            redaction_plan(&surfaces, allowed, omitted, &[], &[1], DISPLAY, 1600, 1000)
+        };
+        // The wallpaper's own sample failed: it stays black as the stream
+        // shows it, the excluded surface stays out, the window above is kept.
+        assert_eq!(
+            plan(&allowed, &omitted),
+            [Step::Keep, Step::Omitted, Step::Omitted, Step::Keep]
+        );
+        // An excluded surface in the stream is still masked.
+        assert_eq!(
+            plan(&allowed, &[(2, 123)]),
+            [Step::Keep, Step::Omitted, Step::Mask, Step::Restore]
+        );
+
+        // Allowed content beneath the unavailable surface adds no mask over
+        // it and no restoration of the window above.
+        let surfaces = vec![
+            at(surface("Finder", "Desktop"), 1, 0.0, 800.0, -2147483626),
+            at(surface("Wallpaper", ""), 2, 0.0, 1600.0, -2147483625),
+            at(surface("TextEdit", "Notes"), 3, 100.0, 700.0, 0),
+        ];
+        assert_eq!(
+            redaction_plan(
+                &surfaces,
+                &[true, true, true],
+                &[(2, 123)],
+                &[],
+                &[1],
+                DISPLAY,
+                1600,
+                1000
+            ),
+            [Step::Keep, Step::Omitted, Step::Keep]
+        );
+    }
+
+    #[tokio::test]
+    async fn reinstatement_is_skipped_when_earlier_work_used_the_frame_budget() {
+        let now = tokio::time::Instant::now();
+        // Earlier work left less than the reserve: no time for sampling.
+        let by = reinstate_by(now, now + Duration::from_millis(500));
+        assert!(by <= now);
+        let calls = std::cell::Cell::new(0);
+        let (sampled, unavailable) = sample_until(vec![0], by, |_| {
+            calls.set(calls.get() + 1);
+            async { Ok(()) }
+        })
+        .await;
+        // No native capture is issued once the frame budget is spent.
+        assert_eq!(calls.get(), 0);
+        assert!(sampled.is_empty());
+        assert_eq!(unavailable, [0]);
+        // Ample time: the local budget applies; it always ends before the
+        // reserve for required work.
+        assert_eq!(reinstate_by(now, now + DEADLINE), now + REINSTATE_BUDGET);
+        let tight = now + REINSTATE_RESERVE + Duration::from_millis(200);
+        assert_eq!(reinstate_by(now, tight), now + Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn reinstatement_sample_held_past_its_budget_still_yields_a_plan() {
+        let by = tokio::time::Instant::now() + Duration::from_millis(50);
+        let (sampled, unavailable) = sample_until(vec![0, 1, 2], by, |index| async move {
+            match index {
+                1 => std::future::pending().await,
+                2 => Err(anyhow!("sample failed")),
+                _ => Ok(index),
+            }
+        })
+        .await;
+        assert_eq!(sampled, [(0, 0)]);
+        assert_eq!(unavailable, [1, 2]);
+    }
+
+    #[test]
+    fn omission_with_an_unresolved_surface_is_not_attempted() {
+        let wanted = [(1, 2), (3, 2)];
+        assert!(resolved_omission(&wanted, vec![(3, 2)]).is_err());
+        assert!(resolved_omission(&wanted, vec![]).is_err());
+        assert!(resolved_omission(&wanted, vec![(1, 2), (3, 2), (5, 2)]).is_err());
+        assert_eq!(
+            resolved_omission(&wanted, vec![(3, 2), (1, 2)]).unwrap(),
+            wanted
         );
     }
 

@@ -111,19 +111,117 @@ pub(crate) async fn content() -> Result<arc::R<sc::ShareableContent>> {
     rx.await?
 }
 
-pub(crate) async fn start(stream: &sc::Stream) -> Result<()> {
+/// The permission grant a request was admitted under.
+pub(crate) type Grant = Arc<Semaphore>;
+
+/// Returns the grant the stream started under.
+pub(crate) async fn start(stream: &sc::Stream) -> Result<Grant> {
     let permit = enter().await?;
     capture_allowed()?;
     let grant = permit.semaphore().clone();
+    let observed = grant.clone();
     let (mut complete, rx) = completion(permit);
     stream.start_with_ch(move |error| {
-        observe_error(error, &grant);
-        complete(match error {
-            None => Ok(()),
-            Some(e) => Err(anyhow!("SCStream: {e:?}")),
-        });
+        observe_error(error, &observed);
+        complete(start_result(error));
     });
-    rx.await?
+    rx.await??;
+    Ok(grant)
+}
+
+fn start_result(error: Option<&cidre::ns::Error>) -> Result<()> {
+    match error {
+        None => Ok(()),
+        Some(e) => Err(anyhow!("SCStream: {e:?}")),
+    }
+}
+
+/// The one optional replacement start a display slot may have outstanding.
+/// Only the native completion releases it, so a start that never completes
+/// cannot be followed by another one, whatever the Rust deadline does.
+pub(crate) struct ReplacementClaim(Arc<AtomicBool>);
+
+impl ReplacementClaim {
+    pub(crate) fn take(outstanding: &Arc<AtomicBool>) -> Result<Self> {
+        ensure!(
+            !outstanding.swap(true, Ordering::AcqRel),
+            "a replacement stream start is still outstanding"
+        );
+        Ok(Self(outstanding.clone()))
+    }
+}
+
+impl Drop for ReplacementClaim {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+type Waiter<T> = oneshot::Receiver<Result<T>>;
+
+/// Completion of a replacement admitted under `live`, the grant the running
+/// stream started under. Unlike `completion`, it does not own admission: the
+/// caller releases the permit once the native start is issued, so a slow
+/// replacement never blocks enumeration or publication. The claim and `keep`
+/// (the started stream) are held until native completion; a late success
+/// whose waiter is gone is stopped by dropping `keep`, never promoted.
+/// `still_live` is whether the source being replaced is still the slot's live
+/// source after admission; without one, only an ordinary start may run.
+fn replacement_completion<T, K>(
+    admitted: &Grant,
+    live: &Grant,
+    still_live: bool,
+    claim: ReplacementClaim,
+    keep: K,
+) -> Result<(impl FnMut(Result<T>), Waiter<T>)> {
+    ensure!(
+        Arc::ptr_eq(admitted, live) && !live.is_closed(),
+        "screen capture grant changed since the live stream started"
+    );
+    ensure!(still_live, "the stream being replaced is no longer live");
+    let (tx, rx) = oneshot::channel();
+    let mut pending = Some((claim, keep, tx));
+    Ok((
+        move |result| {
+            if let Some((claim, keep, tx)) = pending.take() {
+                let _ = tx.send(result);
+                drop(keep);
+                drop(claim);
+            }
+        },
+        rx,
+    ))
+}
+
+/// Start a replacement for a stream already running under `live`. Admission,
+/// lock, permission and native-denial checks are those of every start.
+/// `still_live` returns a guard only while the source being replaced is live;
+/// it is held across the native dispatch so retirement cannot slip between
+/// the check and the start, and released before completion is awaited.
+pub(crate) async fn start_replacement<K: 'static, G>(
+    stream: &sc::Stream,
+    live: &Grant,
+    still_live: impl FnOnce() -> Option<G>,
+    outstanding: &Arc<AtomicBool>,
+    keep: K,
+) -> Result<Grant> {
+    let claim = ReplacementClaim::take(outstanding)?;
+    let permit = enter().await?;
+    capture_allowed()?;
+    let grant = permit.semaphore().clone();
+    let observed = grant.clone();
+    // Checked while admission is held, and held through dispatch.
+    let live_guard = still_live();
+    let (mut complete, rx) =
+        replacement_completion(&grant, live, live_guard.is_some(), claim, keep)?;
+    stream.start_with_ch(move |error| {
+        observe_error(error, &observed);
+        complete(start_result(error));
+    });
+    drop(live_guard);
+    drop(permit);
+    rx.await??;
+    Ok(grant)
 }
 
 #[cfg(test)]
@@ -146,6 +244,61 @@ mod tests {
         assert!(access.try_acquire().is_err());
         complete(Ok(()));
         assert!(access.try_acquire().is_ok());
+    }
+
+    #[tokio::test]
+    async fn held_replacement_completion_admits_others_but_no_second_replacement() {
+        let grant = Arc::new(Semaphore::new(1));
+        let outstanding = Arc::new(AtomicBool::new(false));
+        let permit = grant.clone().acquire_owned().await.unwrap();
+        let claim = ReplacementClaim::take(&outstanding).unwrap();
+        let kept = Arc::new(());
+        let (mut complete, rx) =
+            replacement_completion::<(), _>(permit.semaphore(), &grant, true, claim, kept.clone())
+                .unwrap();
+        // start_replacement releases admission once the native start is issued.
+        drop(permit);
+        assert!(grant.try_acquire().is_ok());
+        // The Rust deadline gives up; the native start is still outstanding.
+        drop(rx);
+        assert!(ReplacementClaim::take(&outstanding).is_err());
+        assert_eq!(Arc::strong_count(&kept), 2);
+        // Late success: the stream is released (stopped) and a retry may run.
+        complete(Ok(()));
+        assert_eq!(Arc::strong_count(&kept), 1);
+        assert!(ReplacementClaim::take(&outstanding).is_ok());
+    }
+
+    #[tokio::test]
+    async fn ordinary_start_holds_admission_until_native_completion() {
+        let grant = Arc::new(Semaphore::new(1));
+        let (mut complete, _rx) = completion::<()>(grant.clone().acquire_owned().await.unwrap());
+        assert!(grant.try_acquire().is_err());
+        complete(Ok(()));
+        assert!(grant.try_acquire().is_ok());
+    }
+
+    #[tokio::test]
+    async fn replacement_needs_the_live_streams_grant() {
+        let gate = Access(Mutex::new(None));
+        let live = gate.session(true).unwrap();
+        assert!(gate.session(false).is_err());
+        let current = gate.session(true).unwrap();
+        let outstanding = Arc::new(AtomicBool::new(false));
+        let claim = ReplacementClaim::take(&outstanding).unwrap();
+        assert!(replacement_completion::<(), _>(&current, &live, true, claim, ()).is_err());
+        // A refused replacement leaves the slot free to try again.
+        assert!(ReplacementClaim::take(&outstanding).is_ok());
+    }
+
+    #[tokio::test]
+    async fn replacement_is_abandoned_if_its_source_was_retired_during_admission() {
+        let grant = Arc::new(Semaphore::new(1));
+        let outstanding = Arc::new(AtomicBool::new(false));
+        let claim = ReplacementClaim::take(&outstanding).unwrap();
+        // Invalidation or an error removed the source while this waited.
+        assert!(replacement_completion::<(), _>(&grant, &grant, false, claim, ()).is_err());
+        assert!(ReplacementClaim::take(&outstanding).is_ok());
     }
 
     #[tokio::test]

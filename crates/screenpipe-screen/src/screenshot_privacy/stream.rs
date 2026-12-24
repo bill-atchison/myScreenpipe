@@ -61,6 +61,9 @@ pub(super) struct Slot {
     /// What the producer last asked the native stream to omit. Read when
     /// choosing a source, never per callback.
     pub(super) omit: Mutex<OmitRequest>,
+    /// A replacement's native start is outstanding. Cleared only by its
+    /// completion; a new slot after invalidation starts clear.
+    replacement_start: Arc<AtomicBool>,
 }
 
 impl Slot {
@@ -76,6 +79,7 @@ impl Slot {
             producer: Mutex::new(None),
             cancelled: Notify::new(),
             omit: Mutex::new(OmitRequest::default()),
+            replacement_start: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -411,6 +415,8 @@ pub(super) struct NativeStream {
     /// Windows this generation's filter omits, sorted. A filter is never
     /// updated in place, so every frame of this stream was captured without them.
     pub omitted: Vec<(u32, i32)>,
+    /// The permission grant this stream started under.
+    grant: std::sync::OnceLock<crate::capture_access::Grant>,
     stream: arc::R<sc::Stream>,
     output: arc::R<Receiver>,
     queue: arc::R<dispatch::Queue>,
@@ -470,7 +476,7 @@ pub(super) async fn source(
             let removed = slot.stream.lock().unwrap_or_else(|e| e.into_inner()).take();
             drop(removed);
         }
-        let native = start(slot, filter, geometry, omitted).await?;
+        let native = start(slot, filter, geometry, omitted, None).await?;
         let replaced = {
             let mut entry = slot.stream.lock().unwrap_or_else(|e| e.into_inner());
             ensure!(
@@ -484,27 +490,57 @@ pub(super) async fn source(
     }
 }
 
-/// Install a started replacement only if `replacing` is still the live source.
-/// Otherwise a newer source (or invalidation) won and the candidate is dropped.
+/// Install a started replacement only if `replacing` is still the live source
+/// and the candidate omits exactly what the producer last asked for. Otherwise
+/// a newer source, a newer request or invalidation won and it is dropped. The
+/// request lock is held across the swap, so the producer cannot change the
+/// wanted set between the check and the promotion.
 pub(super) fn promote(
     slot: &Slot,
     candidate: Arc<NativeStream>,
     replacing: &Arc<NativeStream>,
 ) -> bool {
+    let request = slot.omit.lock().unwrap_or_else(|e| e.into_inner());
     let mut entry = slot.stream.lock().unwrap_or_else(|e| e.into_inner());
-    if !slot.is_active()
-        || !entry
-            .as_ref()
-            .is_some_and(|live| Arc::ptr_eq(live, replacing))
-    {
-        drop(entry);
-        drop(candidate);
-        return false;
-    }
-    let replaced = entry.replace(candidate);
+    let promote =
+        slot.is_active() && may_promote(&request.wanted, &candidate.omitted, &entry, replacing);
+    let replaced = promote.then(|| entry.replace(candidate.clone()));
     drop(entry);
+    drop(request);
     drop(replaced);
-    true
+    drop(candidate);
+    promote
+}
+
+fn may_promote<T>(
+    wanted: &[(u32, i32)],
+    candidate_omits: &[(u32, i32)],
+    live: &Option<Arc<T>>,
+    replacing: &Arc<T>,
+) -> bool {
+    wanted == candidate_omits && live.as_ref().is_some_and(|l| Arc::ptr_eq(l, replacing))
+}
+
+/// The slot's stream lock, only while `live` is its source. Retirement,
+/// invalidation and promotion all take this lock, so holding the guard keeps
+/// `live` the live source until it is dropped.
+fn live_guard<'a, T>(
+    active: bool,
+    entry: &'a Mutex<Option<Arc<T>>>,
+    live: &Arc<T>,
+) -> Option<std::sync::MutexGuard<'a, Option<Arc<T>>>> {
+    let guard = entry.lock().unwrap_or_else(|e| e.into_inner());
+    (active && guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, live))).then_some(guard)
+}
+
+/// Take the live source only if it is still `native`, under one lock, so a
+/// stream that was already replaced cannot remove its successor.
+fn take_if_live<T>(entry: &mut Option<Arc<T>>, native: &Arc<T>) -> Option<Arc<T>> {
+    if entry.as_ref().is_some_and(|live| Arc::ptr_eq(live, native)) {
+        entry.take()
+    } else {
+        None
+    }
 }
 
 /// Create and start a native stream without installing it in the slot.
@@ -513,6 +549,9 @@ pub(super) async fn start(
     filter: &sc::ContentFilter,
     geometry: DisplayGeometry,
     omitted: Vec<(u32, i32)>,
+    // The live source this optional start would replace. Its start does not
+    // hold capture admission until native completion.
+    replacing: Option<&Arc<NativeStream>>,
 ) -> Result<Arc<NativeStream>> {
     let key = geometry.key;
     ensure!(slot.is_active(), "screenshot stream invalidated");
@@ -545,6 +584,7 @@ pub(super) async fn start(
         let native = Arc::new(NativeStream {
             geometry,
             omitted,
+            grant: std::sync::OnceLock::new(),
             stream,
             output,
             queue,
@@ -559,9 +599,25 @@ pub(super) async fn start(
                 Some(&native.queue),
             )
             .map_err(|e| anyhow!("screenshot stream add output: {e:?}"))?;
-        crate::capture_access::start(&native.stream)
-            .await
-            .map_err(|e| anyhow!("screenshot stream start: {e:?}"))?;
+        let grant = match replacing {
+            None => crate::capture_access::start(&native.stream).await,
+            Some(live) => {
+                let grant = live
+                    .grant
+                    .get()
+                    .ok_or_else(|| anyhow!("live screenshot stream has no grant"))?;
+                crate::capture_access::start_replacement(
+                    &native.stream,
+                    grant,
+                    || live_guard(slot.is_active(), &slot.stream, live),
+                    &slot.replacement_start,
+                    native.clone(),
+                )
+                .await
+            }
+        }
+        .map_err(|e| anyhow!("screenshot stream start: {e:?}"))?;
+        let _ = native.grant.set(grant);
         tracing::info!(
             monitor_id = slot.id,
             generation = slot.screenshot_generation,
@@ -642,15 +698,15 @@ pub(super) async fn frame(
             if let Some(error) = &state.error {
                 let error = error.clone();
                 drop(state);
-                // A not-yet-promoted replacement must not retire the live source.
-                let live = slot
-                    .stream
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .is_some_and(|live| Arc::ptr_eq(live, native));
-                if live {
-                    suspend(slot);
+                // Neither a not-yet-promoted replacement nor a replaced old
+                // source may retire the live one.
+                let removed = take_if_live(
+                    &mut slot.stream.lock().unwrap_or_else(|e| e.into_inner()),
+                    native,
+                );
+                if let Some(removed) = removed {
+                    removed.shared.disable();
+                    drop(removed);
                 }
                 return Err(anyhow!("screenshot stream stopped: {error}"));
             }
@@ -718,6 +774,46 @@ pub(super) fn frame_rate() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_source_error_after_promotion_keeps_the_new_source() {
+        let (old, new) = (Arc::new(1), Arc::new(2));
+        let mut live = Some(old.clone());
+        assert!(may_promote(&[(1, 2)], &[(1, 2)], &live, &old));
+        live = Some(new.clone());
+        // The replaced stream reports its error only now.
+        assert!(take_if_live(&mut live, &old).is_none());
+        assert!(live.as_ref().is_some_and(|l| Arc::ptr_eq(l, &new)));
+        // The live source's own error still retires it.
+        assert!(take_if_live(&mut live, &new).is_some());
+        assert!(live.is_none());
+    }
+
+    #[test]
+    fn replacement_dispatch_is_serialized_with_retirement() {
+        let live = Arc::new(());
+        let entry = Mutex::new(Some(live.clone()));
+        let guard = live_guard(true, &entry, &live).unwrap();
+        // Retirement (take_if_live under the slot lock) waits for dispatch.
+        assert!(entry.try_lock().is_err());
+        drop(guard);
+        assert!(take_if_live(&mut entry.lock().unwrap(), &live).is_some());
+        // Retired or invalidated before dispatch: no guard, no start.
+        assert!(live_guard(true, &entry, &live).is_none());
+        let entry = Mutex::new(Some(live.clone()));
+        assert!(live_guard(false, &entry, &live).is_none());
+    }
+
+    #[test]
+    fn candidate_superseded_during_startup_is_not_promoted() {
+        let live = Arc::new(());
+        let entry = Some(live.clone());
+        // The producer now wants a different set than the candidate omits.
+        assert!(!may_promote(&[(3, 2)], &[(1, 2), (3, 2)], &entry, &live));
+        // Another source replaced the one this candidate was started for.
+        assert!(!may_promote(&[(1, 2)], &[(1, 2)], &entry, &Arc::new(())));
+        assert!(may_promote(&[(1, 2)], &[(1, 2)], &entry, &live));
+    }
 
     fn pixels() -> NativeFrame {
         NativeFrame::new(cv::PixelBuf::new(2, 2, cv::PixelFormat::_32_BGRA, None).unwrap())
