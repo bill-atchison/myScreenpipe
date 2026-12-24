@@ -179,10 +179,8 @@ pub async fn install_specific_version(app: &tauri::AppHandle, version: &str) -> 
     if updates_disabled(crate::personal::enabled()) {
         return Err("rollback is unavailable in personal builds".to_string());
     }
-    if crate::enterprise_persistence::update_managed() {
-        return Err(
-            "rollback is unavailable for persistence-managed enterprise installations".to_string(),
-        );
+    if crate::enterprise_persistence::installed() || crate::machine_updater::installed() {
+        return Err("rollback is unavailable for service-managed installations".to_string());
     }
     require_update_route(app, EnterpriseUpdateRoute::Tauri).map_err(|error| error.to_string())?;
     let target_arch = get_target_arch();
@@ -299,6 +297,7 @@ fn enterprise_app_update_policy(settings: &SettingsStore) -> &serde_json::Value 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EnterpriseUpdateRoute {
     Tauri,
+    MachineService,
     PersistentPackage,
     ExternalManager,
 }
@@ -306,6 +305,7 @@ enum EnterpriseUpdateRoute {
 fn enterprise_update_route_for(
     mode: Option<&str>,
     persistence_installed: bool,
+    machine_updater_installed: bool,
 ) -> EnterpriseUpdateRoute {
     // Legacy Auto-detect, unset and unknown modes require an explicit opt-in.
     if mode != Some("screenpipe") {
@@ -315,6 +315,8 @@ fn enterprise_update_route_for(
         // Never replace only the app bundle: the package route establishes a
         // trusted maintenance window and reconciles the privileged components.
         EnterpriseUpdateRoute::PersistentPackage
+    } else if machine_updater_installed {
+        EnterpriseUpdateRoute::MachineService
     } else {
         EnterpriseUpdateRoute::Tauri
     }
@@ -322,13 +324,21 @@ fn enterprise_update_route_for(
 
 fn update_route(app: &tauri::AppHandle) -> EnterpriseUpdateRoute {
     if !is_enterprise_build(app) {
-        return EnterpriseUpdateRoute::Tauri;
+        return if crate::machine_updater::installed() {
+            EnterpriseUpdateRoute::MachineService
+        } else {
+            EnterpriseUpdateRoute::Tauri
+        };
     }
     let settings = SettingsStore::get(app).ok().flatten();
     let mode = settings
         .as_ref()
         .and_then(|settings| enterprise_app_update_policy(settings)["mode"].as_str());
-    enterprise_update_route_for(mode, crate::enterprise_persistence::update_managed())
+    enterprise_update_route_for(
+        mode,
+        crate::enterprise_persistence::installed(),
+        crate::machine_updater::installed(),
+    )
 }
 
 fn require_update_route(
@@ -551,6 +561,18 @@ fn request_persistent_update_for_restart() -> Result<(), String> {
     if result.is_err() {
         // No privileged handoff occurred. A deleted/failed staging write must
         // remain retryable, rather than permanently latching "restarting".
+        UPDATE_RESTART_STARTED.store(false, Ordering::SeqCst);
+    }
+    result.map(|_| ())
+}
+
+fn request_machine_update_for_restart() -> Result<(), String> {
+    let result = crate::machine_updater::request_staged_update_and_wake().and_then(|version| {
+        version.ok_or_else(|| {
+            "machine update is no longer staged; check for updates again".to_string()
+        })
+    });
+    if result.is_err() {
         UPDATE_RESTART_STARTED.store(false, Ordering::SeqCst);
     }
     result.map(|_| ())
@@ -782,14 +804,18 @@ pub async fn restart_for_update(
     })?;
 
     require_update_route(&app, route).map_err(|error| error.to_string())?;
-    let persistent_version = if route == EnterpriseUpdateRoute::PersistentPackage {
-        Some(
+    let staged_service_version = match route {
+        EnterpriseUpdateRoute::PersistentPackage => Some(
             crate::enterprise_persistence::staged_version().ok_or_else(|| {
                 "persistent update is no longer staged; check for updates again".to_string()
             })?,
-        )
-    } else {
-        None
+        ),
+        EnterpriseUpdateRoute::MachineService => Some(
+            crate::machine_updater::staged_version().ok_or_else(|| {
+                "machine update is no longer staged; check for updates again".to_string()
+            })?,
+        ),
+        EnterpriseUpdateRoute::Tauri | EnterpriseUpdateRoute::ExternalManager => None,
     };
 
     // Only the first trigger applies; later ones ride the in-flight restart.
@@ -801,7 +827,7 @@ pub async fn restart_for_update(
     // Durable "we are about to apply vX" marker: the next boot compares it
     // with the running version, so a swap that silently failed to apply is
     // detected instead of the app just quietly staying old.
-    if let Some(to_version) = persistent_version.clone().or_else(|| {
+    if let Some(to_version) = staged_service_version.clone().or_else(|| {
         #[cfg(target_os = "macos")]
         {
             crate::staged_update::staged_version()
@@ -834,8 +860,15 @@ pub async fn restart_for_update(
             return Err(error.to_string());
         }
     }
-    if persistent_version.is_some() {
+    if route == EnterpriseUpdateRoute::PersistentPackage {
         if let Err(error) = request_persistent_update_for_restart() {
+            UPDATE_RESTART_STARTED.store(false, Ordering::SeqCst);
+            crate::search_only::cancel_restart();
+            crate::search_only::recover_after_failed_update(app.clone());
+            return Err(error);
+        }
+    } else if route == EnterpriseUpdateRoute::MachineService {
+        if let Err(error) = request_machine_update_for_restart() {
             UPDATE_RESTART_STARTED.store(false, Ordering::SeqCst);
             crate::search_only::cancel_restart();
             crate::search_only::recover_after_failed_update(app.clone());
@@ -846,7 +879,7 @@ pub async fn restart_for_update(
     // Off-thread so the IPC reply flushes before runtime teardown.
     // Keep the reservation until process exit, including that IPC delay.
     std::mem::forget(restart);
-    if persistent_version.is_some() {
+    if staged_service_version.is_some() {
         crate::process_exit::request_full_app_quit(app.clone());
     } else {
         crate::process_exit::request_prepared_app_relaunch(
@@ -1611,7 +1644,10 @@ impl UpdatesManager {
             // place, so managed installs with automatic installation off must
             // also wait for an explicit banner click. macOS stages until exit.
             let defer_install_to_banner = !auto_update
-                && enterprise_route != EnterpriseUpdateRoute::PersistentPackage
+                && !matches!(
+                    enterprise_route,
+                    EnterpriseUpdateRoute::PersistentPackage | EnterpriseUpdateRoute::MachineService
+                )
                 && (cfg!(target_os = "windows")
                     || (cfg!(target_os = "linux") && is_enterprise_build(&self.app)));
             if defer_install_to_banner {
@@ -1768,6 +1804,8 @@ impl UpdatesManager {
                     #[cfg(target_os = "windows")]
                     let result = if let Some(result) = persistent_result {
                         result
+                    } else if enterprise_route == EnterpriseUpdateRoute::MachineService {
+                        crate::machine_updater::stage_update(&self.app, &update, on_chunk).await
                     } else {
                         match update.download(on_chunk, || {}).await {
                             Ok(bytes) => {
@@ -2054,6 +2092,8 @@ impl UpdatesManager {
 
                 let persistent_update =
                     enterprise_route == EnterpriseUpdateRoute::PersistentPackage;
+                let machine_service_update =
+                    enterprise_route == EnterpriseUpdateRoute::MachineService;
 
                 stop_before_update(&self.app)
                     .await
@@ -2065,9 +2105,16 @@ impl UpdatesManager {
                         crate::search_only::recover_after_failed_update(self.app.clone());
                         return Err(std::io::Error::other(error).into());
                     }
+                } else if machine_service_update {
+                    if let Err(error) = request_machine_update_for_restart() {
+                        UPDATE_RESTART_STARTED.store(false, Ordering::SeqCst);
+                        crate::search_only::cancel_restart();
+                        crate::search_only::recover_after_failed_update(self.app.clone());
+                        return Err(std::io::Error::other(error).into());
+                    }
                 }
                 std::mem::forget(restart);
-                if persistent_update {
+                if persistent_update || machine_service_update {
                     crate::process_exit::request_full_app_quit(self.app.clone());
                 } else {
                     crate::process_exit::request_prepared_app_relaunch(
@@ -3000,25 +3047,37 @@ pub(crate) mod tests {
     #[test]
     fn only_explicit_screenpipe_mode_selects_an_updater_transport() {
         for persistence in [false, true] {
-            for mode in [
-                None,
-                Some("auto_detect"),
-                Some("manual"),
-                Some("mdm"),
-                Some("unknown"),
-            ] {
-                assert_eq!(
-                    enterprise_update_route_for(mode, persistence),
-                    EnterpriseUpdateRoute::ExternalManager,
-                );
+            for machine_updater in [false, true] {
+                for mode in [
+                    None,
+                    Some("auto_detect"),
+                    Some("manual"),
+                    Some("mdm"),
+                    Some("unknown"),
+                ] {
+                    assert_eq!(
+                        enterprise_update_route_for(mode, persistence, machine_updater),
+                        EnterpriseUpdateRoute::ExternalManager,
+                    );
+                }
             }
         }
         assert_eq!(
-            enterprise_update_route_for(Some("screenpipe"), false),
+            enterprise_update_route_for(Some("screenpipe"), false, false),
             EnterpriseUpdateRoute::Tauri,
         );
         assert_eq!(
-            enterprise_update_route_for(Some("screenpipe"), true),
+            enterprise_update_route_for(Some("screenpipe"), false, true),
+            EnterpriseUpdateRoute::MachineService,
+        );
+        // Persistence package always wins if both booleans were ever passed,
+        // keeping persistent and on-demand update transports strictly disjoint.
+        assert_eq!(
+            enterprise_update_route_for(Some("screenpipe"), true, false),
+            EnterpriseUpdateRoute::PersistentPackage,
+        );
+        assert_eq!(
+            enterprise_update_route_for(Some("screenpipe"), true, true),
             EnterpriseUpdateRoute::PersistentPackage,
         );
     }

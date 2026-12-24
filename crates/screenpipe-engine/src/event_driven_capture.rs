@@ -970,6 +970,23 @@ fn record_persisted_capture(
     monitor.record_db_write(duration);
 }
 
+fn record_raw_capture(
+    aggregate: &screenpipe_screen::PipelineMetrics,
+    monitor: &screenpipe_screen::PipelineMetrics,
+    duration_ms: u64,
+    screenshot_at: Option<chrono::DateTime<Utc>>,
+) {
+    record_persisted_capture(aggregate, monitor, Duration::from_millis(duration_ms));
+    if let Some(at) = screenshot_at {
+        aggregate.record_raw_snapshot(
+            at.timestamp().max(0) as u64,
+            aggregate
+                .last_db_write_ts
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+    }
+}
+
 /// Record the mutually exclusive live OCR cache outcomes carried by a
 /// successfully persisted capture result.
 fn record_ocr_result_metrics(
@@ -1182,7 +1199,8 @@ pub(crate) async fn event_driven_capture_loop(
         &tree_walker_config.included_windows,
         &tree_walker_config.ignored_urls,
         &tree_walker_config.included_urls,
-    );
+    )
+    .with_strict_capture_privacy(tree_walker_config.strict_capture_privacy);
     let ledger_window_filters = ledger_window_filters(
         &window_filters,
         focused_window_screenshots,
@@ -1295,12 +1313,17 @@ pub(crate) async fn event_driven_capture_loop(
                         "startup capture for monitor {}: frame_id={}, dur={}ms",
                         monitor_id, result.frame_id, result.duration_ms
                     );
-                } else if let Some(PairedCaptureOutcome::Raw { duration_ms }) = output.result {
+                } else if let Some(PairedCaptureOutcome::Raw {
+                    duration_ms,
+                    screenshot_at,
+                }) = output.result
+                {
                     last_db_write = Instant::now();
-                    record_persisted_capture(
+                    record_raw_capture(
                         &vision_metrics,
                         &monitor_liveness,
-                        Duration::from_millis(duration_ms),
+                        duration_ms,
+                        screenshot_at,
                     );
                 } else if let Some(kind) = output.corrupt {
                     // Frame rejected as corrupt (black / green band) — distinct
@@ -2368,15 +2391,18 @@ pub(crate) async fn event_driven_capture_loop(
                                 output.elements_deduped,
                                 monitor_id
                             );
-                        } else if let Some(PairedCaptureOutcome::Raw { duration_ms }) =
-                            output.result
+                        } else if let Some(PairedCaptureOutcome::Raw {
+                            duration_ms,
+                            screenshot_at,
+                        }) = output.result
                         {
                             last_db_write = Instant::now();
                             correlation_ids.clear();
-                            record_persisted_capture(
+                            record_raw_capture(
                                 &vision_metrics,
                                 &monitor_liveness,
-                                Duration::from_millis(duration_ms),
+                                duration_ms,
+                                screenshot_at,
                             );
                         } else {
                             // Capture skipped — content dedup, window filter, or
@@ -2620,7 +2646,7 @@ struct LightweightFocusedMetadata {
 }
 
 fn capture_can_seed_visual_comparer(filters: &WindowFilters, focused_only: bool) -> bool {
-    !focused_only && !filters.has_window_patterns()
+    !focused_only && !filters.has_window_patterns() && !filters.requires_verified_capture()
 }
 
 fn mask_image_to_focused_window(
@@ -3229,7 +3255,10 @@ fn permits_redacted_desktop_without_focus(
     pixels_verified: bool,
     pause_on_drm: bool,
 ) -> bool {
-    pixels_verified && filters.has_window_patterns() && !pause_on_drm
+    pixels_verified
+        && filters.has_window_patterns()
+        && !pause_on_drm
+        && !filters.requires_verified_capture()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3564,12 +3593,22 @@ async fn do_capture(
 
         // macOS selects a prepared stream frame with its own policy and scene.
         // Other platforms retain their existing positive-selection boundary.
+        // Windows snapshot persistence must select a new WGC delivery. Streaming
+        // video and preview readers may reuse their cache independently, but a
+        // cached native observation is never a new screenshot.
+        #[cfg(target_os = "windows")]
+        let fresh_pixels = {
+            let _ = context_changed;
+            true
+        };
+        #[cfg(not(target_os = "windows"))]
+        let fresh_pixels = capture_needs_fresh_pixels(trigger, context_changed);
         match capture_monitor_frame_for_snapshot(
             params.monitor,
             window_filters,
             exclusion_sources(params.tree_walker_config),
             &excluded_ids,
-            capture_needs_fresh_pixels(trigger, context_changed),
+            fresh_pixels,
             params.snapshot_writer.max_width(),
         )
         .await
@@ -3633,11 +3672,12 @@ async fn do_capture(
     // (prevents re-triggering on the same bad frame). The caller records the
     // matching telemetry counter from `corrupt`.
     if !screenshot_disabled && !skip_pixels_for_unknown_exclusions {
-        if let Some(kind) =
-            frame_corruption_with_privacy_padding(&image, window_filters.has_window_patterns())
-                .filter(|kind| {
-                    !window_filters.streaming_mode() || !matches!(kind, CorruptKind::Black)
-                })
+        // Strict Windows URL rules also compose isolated windows over black.
+        // A small allowed surface can otherwise be mistaken for a blank frame.
+        let privacy_padding = window_filters.has_window_patterns()
+            || (cfg!(target_os = "windows") && window_filters.requires_verified_capture());
+        if let Some(kind) = frame_corruption_with_privacy_padding(&image, privacy_padding)
+            .filter(|kind| !window_filters.streaming_mode() || !matches!(kind, CorruptKind::Black))
         {
             match kind {
                 // Green is the notable, rarer signal — surface it at warn so it
@@ -3686,6 +3726,12 @@ async fn do_capture(
         || (params.focused_window_screenshots
             && focus_decision == RedactedFocusDecision::PixelsOnly)
     {
+        if window_filters.requires_verified_capture() {
+            info!(
+                monitor_id = params.monitor_id,
+                "strict capture privacy: frame withheld by window identity or policy check"
+            );
+        }
         return Ok(CaptureOutput {
             result: None,
             image,
@@ -3836,6 +3882,13 @@ async fn do_capture(
         // confirmed exclusions block the screenshot.
         let filters = screenpipe_a11y::tree::check_focused_window_filters(config.clone())?;
         if !filters.permits_deferred_capture(&config) || params.pause_on_drm_content {
+            if window_filters.requires_verified_capture() {
+                info!(
+                    monitor_id = params.monitor_id,
+                    drm_check_required = params.pause_on_drm_content,
+                    "strict capture privacy: frame withheld while accessibility checks are deferred"
+                );
+            }
             return Ok(CaptureOutput {
                 result: None,
                 image,
@@ -3982,6 +4035,9 @@ async fn do_capture(
             .await;
         }
         Some(TreeWalkResult::Skipped(reason)) => {
+            if window_filters.requires_verified_capture() {
+                info!(monitor_id = params.monitor_id, %reason, "strict capture privacy: frame withheld by accessibility policy check");
+            }
             if !matches!(reason, screenpipe_a11y::tree::SkipReason::UrlPending) {
                 let _ = params
                     .tree_walker
@@ -4253,11 +4309,16 @@ async fn do_capture(
         });
     }
 
-    // Final window and URL gate after metadata resolution. Only confirmed
-    // exclusions reject the capture: unconfirmed focus metadata (such as a
-    // secondary monitor) or missing browser URLs are allowed through.
+    // Default capture requires a confirmed exclusion. Strict CLI capture also
+    // requires a known app and coherent focus before using the resolved URL.
+    let strict = window_filters.requires_verified_capture();
+    let identity_unverified = strict
+        && (!ax_screenshot_coherent
+            || !monitor_hosts_focus
+            || app_name_owned.is_none()
+            || (window_filters.has_window_patterns() && window_name_owned.is_none()));
     let has_resolved_window_identity = app_name_owned.is_some() || window_name_owned.is_some();
-    let window_disallowed = has_resolved_window_identity
+    let window_disallowed = (has_resolved_window_identity || strict)
         && !window_filters.is_valid(
             app_name_owned.as_deref().unwrap_or_default(),
             window_name_owned.as_deref().unwrap_or_default(),
@@ -4271,7 +4332,16 @@ async fn do_capture(
             && window_name_owned
                 .as_deref()
                 .is_some_and(|title| window_filters.is_title_suggesting_blocked_url(title)));
-    if window_disallowed || url_disallowed {
+    if identity_unverified || window_disallowed || url_disallowed {
+        if strict {
+            info!(
+                monitor_id = params.monitor_id,
+                identity_unverified,
+                window_disallowed,
+                url_disallowed,
+                "strict capture privacy: frame withheld by final policy check"
+            );
+        }
         debug!(
             "skipping capture: resolved window/URL matched exclusion policy on monitor {}",
             params.monitor_id
@@ -4362,11 +4432,10 @@ async fn do_capture(
             )
     };
 
-    // The opt-in focused-window mode restricts pixels to a focused window while
-    // preserving monitor dimensions for accessibility and OCR coordinates. URL
-    // allowlists govern confirmed browser URLs without masking other windows or
-    // suppressing frames when bounds are unavailable.
-    let scope_to_focused_window = params.focused_window_screenshots;
+    // Strict URL allowlists and focused-window mode restrict pixels to the
+    // focused window, preserving monitor coordinates for accessibility and OCR.
+    let scope_to_focused_window =
+        params.focused_window_screenshots || (strict && window_filters.has_url_allowlist());
     let snapshot_image = snapshot_image.as_ref().filter(|_| !scope_to_focused_window);
     let (image, scoped_pixels_unverified) = apply_screenshot_scope(
         image,

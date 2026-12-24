@@ -31,6 +31,7 @@ pub mod vault;
 pub mod view;
 pub mod vision;
 
+use anyhow::Context;
 use clap::parser::ValueSource;
 use clap::{ArgAction, ArgMatches, ValueEnum};
 use clap::{Args, Parser, Subcommand, ValueHint};
@@ -568,7 +569,7 @@ pub struct RecordArgs {
     #[arg(long, default_value_t = false)]
     pub async_image_pii_redaction: bool,
 
-    /// AI PII workers use local ONNX or the attested AWS Nitro enclave
+    /// AI PII workers use local ONNX or an attested Google Confidential Space workload
     /// (nitro, cloud, enclave, or the legacy tinfoil setting).
     #[arg(long, default_value = "local")]
     pub pii_backend: String,
@@ -724,6 +725,11 @@ pub struct RecordArgs {
     /// exclude one branch, combine it with a more specific `--url-block`.
     #[arg(long, value_parser = parse_domain_rule)]
     pub url_allow: Vec<DomainRule>,
+
+    /// With window or URL rules, withhold captures whose app, window, or browser
+    /// URL cannot be verified. Applies only to this recording invocation.
+    #[arg(long)]
+    pub strict_capture_privacy: bool,
 
     /// Automatically detect and skip incognito / private browsing windows.
     /// Pass `--ignore-incognito-windows=false` to record them.
@@ -1251,6 +1257,7 @@ impl RecordArgs {
         let clipboard_off = self.disable_clipboard_capture && !self.enable_snippet_capture;
         crate::ui_recorder::UiRecorderConfig {
             enabled: true,
+            strict_capture_privacy: self.strict_capture_privacy,
             pii_removal_scope: if self.use_pii_removal {
                 self.pii_removal_scope
             } else {
@@ -1426,7 +1433,10 @@ impl RecordArgs {
             false
         };
 
-        let persisted_settings = load_recording_settings_from_store(&data_dir)?;
+        let persisted_settings = load_recording_settings_from_store(
+            &data_dir,
+            self.strict_capture_privacy.then_some(sources),
+        )?;
         let loaded_from_store = persisted_settings.is_some();
         let mut settings = persisted_settings.unwrap_or_else(|| self.to_recording_settings());
         let mut fresh_tier = None;
@@ -1488,6 +1498,28 @@ impl RecordArgs {
 
         let mut config =
             crate::recording_config::RecordingConfig::from_settings(&settings, data_dir, None);
+        config.strict_capture_privacy = self.strict_capture_privacy;
+        if self.strict_capture_privacy {
+            let policy = screenpipe_a11y::url_filter::UrlPolicy::new(
+                &config.ignored_urls,
+                &config.included_urls,
+            );
+            if let Some(reason) = policy.invalid_reason() {
+                anyhow::bail!(
+                    "strict capture privacy: fix the invalid URL rule before recording: {reason}"
+                );
+            }
+            if config
+                .ignored_urls
+                .iter()
+                .any(|rule| matches!(rule, UrlRule::Legacy(pattern) if pattern.trim().is_empty()))
+            {
+                anyhow::bail!(
+                    "strict capture privacy: remove the empty --ignored-urls rule before recording"
+                );
+            }
+        }
+
         // Mirror the CLI flag, but never let the user turn auth OFF when
         // the API is bound to the LAN — that would publish an unauthenticated
         // service. `from_settings` already enforces this; we reapply it
@@ -1794,6 +1826,7 @@ fn remove_explicit_window_patterns(saved: &mut Vec<String>, explicit: &[String])
 
 fn load_recording_settings_from_store(
     data_dir: &Path,
+    strict_sources: Option<&RecordArgSources>,
 ) -> anyhow::Result<Option<screenpipe_config::RecordingSettings>> {
     let path = store_file::store_path_for(data_dir);
     if !path.exists() {
@@ -1811,6 +1844,30 @@ fn load_recording_settings_from_store(
     };
     if settings_value.is_null() {
         return Ok(None);
+    }
+
+    if let Some(sources) = strict_sources {
+        // Validate the effective saved rules before the shared settings loader can
+        // discard malformed entries. Explicit CLI rules replace these fields.
+        if !sources.ignored_urls && !sources.url_block {
+            if let Some(value) = settings_value.get("ignoredUrls") {
+                let rules: Vec<UrlRule> = serde_json::from_value(value.clone()).context(
+                    "strict capture privacy: fix ignoredUrls or replace it with --url-block",
+                )?;
+                if rules.iter().any(
+                    |rule| matches!(rule, UrlRule::Legacy(pattern) if pattern.trim().is_empty()),
+                ) {
+                    anyhow::bail!("strict capture privacy: remove the empty ignoredUrls rule or replace it with --url-block");
+                }
+            }
+        }
+        if !sources.url_allow {
+            if let Some(value) = settings_value.get("includedUrls") {
+                serde_json::from_value::<Vec<DomainRule>>(value.clone()).context(
+                    "strict capture privacy: fix includedUrls or replace it with --url-allow",
+                )?;
+            }
+        }
     }
 
     let settings = serde_json::from_value(settings_value.clone())
@@ -2785,7 +2842,7 @@ mod tests {
             assert_eq!(filters.is_valid("Cursor", "Project"), include);
             assert!(!filters.is_valid("Private", "Secrets"));
 
-            let reloaded = load_recording_settings_from_store(root.path())
+            let reloaded = load_recording_settings_from_store(root.path(), None)
                 .unwrap()
                 .unwrap();
             assert_eq!(reloaded.ignored_windows, ignored);
@@ -4020,6 +4077,67 @@ mod tests {
             Command::Record(args) => args,
             _ => panic!("expected Record command"),
         }
+    }
+
+    #[tokio::test]
+    async fn strict_capture_privacy_is_cli_only_and_does_not_persist() {
+        let root = tempfile::tempdir().unwrap();
+        let strict = [
+            "screenpipe",
+            "record",
+            "--api-auth=false",
+            "--strict-capture-privacy",
+        ];
+        let regular = ["screenpipe", "record", "--api-auth=false"];
+        for (argv, expected) in [(strict.as_slice(), true), (regular.as_slice(), false)] {
+            let matches = Cli::command().try_get_matches_from(argv).unwrap();
+            let sources = RecordArgSources::from_cli_matches(&matches);
+            let Command::Record(args) = Cli::try_parse_from(argv).unwrap().command else {
+                panic!("expected Record command");
+            };
+            let config = args
+                .into_recording_config(root.path().into(), &sources)
+                .await
+                .unwrap();
+            assert_eq!(config.strict_capture_privacy, expected);
+            assert_eq!(
+                config.to_ui_recorder_config().strict_capture_privacy,
+                expected
+            );
+        }
+        let store = store_file::read_store_for(root.path()).unwrap();
+        assert!(store["settings"].get("strictCapturePrivacy").is_none());
+        let desktop = crate::recording_config::RecordingConfig::from_settings(
+            &load_recording_settings_from_store(root.path(), None)
+                .unwrap()
+                .unwrap(),
+            root.path().into(),
+            None,
+        );
+        assert!(!desktop.strict_capture_privacy);
+    }
+
+    #[test]
+    fn strict_capture_privacy_rejects_malformed_saved_rules_until_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        store_file::write_store_for(
+            root.path(),
+            &serde_json::json!({"settings": {"ignoredUrls": [null, "private.example"]}}),
+        )
+        .unwrap();
+
+        assert!(load_recording_settings_from_store(root.path(), None).is_ok());
+        let sources = record_sources(["screenpipe", "record", "--strict-capture-privacy"]);
+        let err = load_recording_settings_from_store(root.path(), Some(&sources)).unwrap_err();
+        assert!(err.to_string().contains("fix ignoredUrls"));
+        let replacement = record_sources([
+            "screenpipe",
+            "record",
+            "--strict-capture-privacy",
+            "--url-block",
+            "private.example",
+        ]);
+        assert!(load_recording_settings_from_store(root.path(), Some(&replacement)).is_ok());
     }
 
     #[tokio::test]

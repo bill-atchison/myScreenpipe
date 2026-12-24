@@ -103,6 +103,7 @@ mod livetext;
 #[cfg(target_os = "macos")]
 mod livetext_ffi;
 mod enterprise_persistence;
+mod machine_updater;
 mod meeting_export;
 mod workflow_video;
 mod workflow_video_cli;
@@ -1049,6 +1050,7 @@ async fn main() {
     .await;
 
     let recording_state = RecordingState {
+        vision_metrics: Default::default(),
         server_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
         server: Arc::new(tokio::sync::Mutex::new(None)),
         server_shutdown: Default::default(),
