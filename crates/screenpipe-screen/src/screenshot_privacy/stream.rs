@@ -491,19 +491,54 @@ pub(super) async fn source(
 }
 
 /// Install a started replacement only if `replacing` is still the live source
-/// and the candidate omits exactly what the producer last asked for. Otherwise
-/// a newer source, a newer request or invalidation won and it is dropped. The
-/// request lock is held across the swap, so the producer cannot change the
-/// wanted set between the check and the promotion.
+/// and the candidate omits exactly what the producer last asked for, before
+/// the attempt's `deadline`. Otherwise a newer source, a newer request,
+/// invalidation or the deadline won and it is dropped. The request lock is
+/// held across the swap, so the producer cannot change the wanted set between
+/// the check and the promotion.
 pub(super) fn promote(
     slot: &Slot,
     candidate: Arc<NativeStream>,
     replacing: &Arc<NativeStream>,
+    deadline: tokio::time::Instant,
 ) -> bool {
-    let request = slot.omit.lock().unwrap_or_else(|e| e.into_inner());
-    let mut entry = slot.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let promote =
-        slot.is_active() && may_promote(&request.wanted, &candidate.omitted, &entry, replacing);
+    let omitted = candidate.omitted.clone();
+    swap_if_promotable(
+        &slot.omit,
+        &slot.stream,
+        || slot.is_active(),
+        &omitted,
+        candidate,
+        replacing,
+        tokio::time::Instant::now,
+        deadline,
+    )
+}
+
+/// `promote` over any source type. `active` and `now` are read only while
+/// both locks are held.
+#[allow(clippy::too_many_arguments)]
+fn swap_if_promotable<T>(
+    request: &Mutex<OmitRequest>,
+    entry: &Mutex<Option<Arc<T>>>,
+    active: impl FnOnce() -> bool,
+    candidate_omits: &[(u32, i32)],
+    candidate: Arc<T>,
+    replacing: &Arc<T>,
+    now: impl FnOnce() -> tokio::time::Instant,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let request = request.lock().unwrap_or_else(|e| e.into_inner());
+    let mut entry = entry.lock().unwrap_or_else(|e| e.into_inner());
+    let promote = active()
+        && may_promote(
+            &request.wanted,
+            candidate_omits,
+            &entry,
+            replacing,
+            now(),
+            deadline,
+        );
     let replaced = promote.then(|| entry.replace(candidate.clone()));
     drop(entry);
     drop(request);
@@ -517,20 +552,26 @@ fn may_promote<T>(
     candidate_omits: &[(u32, i32)],
     live: &Option<Arc<T>>,
     replacing: &Arc<T>,
+    now: tokio::time::Instant,
+    deadline: tokio::time::Instant,
 ) -> bool {
-    wanted == candidate_omits && live.as_ref().is_some_and(|l| Arc::ptr_eq(l, replacing))
+    now < deadline
+        && wanted == candidate_omits
+        && live.as_ref().is_some_and(|l| Arc::ptr_eq(l, replacing))
 }
 
 /// The slot's stream lock, only while `live` is its source. Retirement,
 /// invalidation and promotion all take this lock, so holding the guard keeps
-/// `live` the live source until it is dropped.
+/// `live` the live source until it is dropped. `active` is read only once the
+/// lock is held: `close` clears activity and then takes this lock, so an
+/// invalidation is either seen here or waits for the dispatch to finish.
 fn live_guard<'a, T>(
-    active: bool,
+    active: impl FnOnce() -> bool,
     entry: &'a Mutex<Option<Arc<T>>>,
     live: &Arc<T>,
 ) -> Option<std::sync::MutexGuard<'a, Option<Arc<T>>>> {
     let guard = entry.lock().unwrap_or_else(|e| e.into_inner());
-    (active && guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, live))).then_some(guard)
+    (guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, live)) && active()).then_some(guard)
 }
 
 /// Take the live source only if it is still `native`, under one lock, so a
@@ -609,7 +650,7 @@ pub(super) async fn start(
                 crate::capture_access::start_replacement(
                     &native.stream,
                     grant,
-                    || live_guard(slot.is_active(), &slot.stream, live),
+                    || live_guard(|| slot.is_active(), &slot.stream, live),
                     &slot.replacement_start,
                     native.clone(),
                 )
@@ -779,7 +820,8 @@ mod tests {
     fn old_source_error_after_promotion_keeps_the_new_source() {
         let (old, new) = (Arc::new(1), Arc::new(2));
         let mut live = Some(old.clone());
-        assert!(may_promote(&[(1, 2)], &[(1, 2)], &live, &old));
+        let (now, later) = in_time();
+        assert!(may_promote(&[(1, 2)], &[(1, 2)], &live, &old, now, later));
         live = Some(new.clone());
         // The replaced stream reports its error only now.
         assert!(take_if_live(&mut live, &old).is_none());
@@ -793,26 +835,163 @@ mod tests {
     fn replacement_dispatch_is_serialized_with_retirement() {
         let live = Arc::new(());
         let entry = Mutex::new(Some(live.clone()));
-        let guard = live_guard(true, &entry, &live).unwrap();
+        let guard = live_guard(|| true, &entry, &live).unwrap();
         // Retirement (take_if_live under the slot lock) waits for dispatch.
         assert!(entry.try_lock().is_err());
         drop(guard);
         assert!(take_if_live(&mut entry.lock().unwrap(), &live).is_some());
         // Retired or invalidated before dispatch: no guard, no start.
-        assert!(live_guard(true, &entry, &live).is_none());
+        assert!(live_guard(|| true, &entry, &live).is_none());
         let entry = Mutex::new(Some(live.clone()));
-        assert!(live_guard(false, &entry, &live).is_none());
+        assert!(live_guard(|| false, &entry, &live).is_none());
+    }
+
+    #[test]
+    fn activity_cleared_while_dispatch_waits_for_the_lock_is_seen() {
+        let slot = Arc::new(Slot::new(
+            7,
+            crate::stream_invalidation::screenshot_generation(),
+        ));
+        let live = Arc::new(());
+        let entry = Arc::new(Mutex::new(Some(live.clone())));
+        // Retirement holds the stream lock while dispatch is being decided.
+        let held = entry.lock().unwrap();
+        let dispatch = {
+            let (slot, entry, live) = (slot.clone(), entry.clone(), live.clone());
+            std::thread::spawn(move || {
+                live_guard(
+                    || {
+                        // Activity is read only while dispatch holds the lock.
+                        assert!(entry.try_lock().is_err());
+                        slot.is_active()
+                    },
+                    &entry,
+                    &live,
+                )
+                .is_some()
+            })
+        };
+        // `close` clears activity outside the lock, while dispatch waits.
+        slot.active.store(false, Ordering::Release);
+        drop(held);
+        assert!(!dispatch.join().unwrap(), "invalidated slot was dispatched");
+    }
+
+    #[test]
+    fn guard_reads_activity_only_while_it_holds_the_lock() {
+        let slot = Slot::new(7, crate::stream_invalidation::screenshot_generation());
+        let live = Arc::new(());
+        // Unlocked, and no other thread: only live_guard can hold the lock.
+        let entry = Mutex::new(Some(live.clone()));
+        let reads = std::cell::Cell::new(0);
+        let active = || {
+            reads.set(reads.get() + 1);
+            assert!(entry.try_lock().is_err(), "activity read before the lock");
+            slot.is_active()
+        };
+        assert!(live_guard(active, &entry, &live).is_some());
+        slot.active.store(false, Ordering::Release);
+        assert!(live_guard(active, &entry, &live).is_none());
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn candidate_is_not_promoted_after_its_deadline() {
+        let request = Mutex::new(OmitRequest {
+            wanted: vec![(1, 2)],
+            ..Default::default()
+        });
+        let (live, candidate) = (Arc::new(1), Arc::new(2));
+        let entry = Mutex::new(Some(live.clone()));
+        let deadline = tokio::time::Instant::now();
+        // The clock is read under both slot locks, after they were waited for.
+        let clock = |at: tokio::time::Instant| {
+            let (request, entry) = (&request, &entry);
+            move || {
+                assert!(request.try_lock().is_err() && entry.try_lock().is_err());
+                at
+            }
+        };
+        let swap = |at| {
+            swap_if_promotable(
+                &request,
+                &entry,
+                || true,
+                &[(1, 2)],
+                candidate.clone(),
+                &live,
+                clock(at),
+                deadline,
+            )
+        };
+        // Expired: dropped, and the live source stays installed.
+        assert!(!swap(deadline));
+        assert!(!swap(deadline + std::time::Duration::from_secs(1)));
+        assert!(entry
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|l| Arc::ptr_eq(l, &live)));
+        // In time: the same candidate replaces it.
+        assert!(swap(deadline - std::time::Duration::from_millis(1)));
+        assert!(entry
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|l| Arc::ptr_eq(l, &candidate)));
+
+        let live = Arc::new(());
+        let entry = Some(live.clone());
+        let (now, later) = in_time();
+        assert!(may_promote(&[(1, 2)], &[(1, 2)], &entry, &live, now, later));
+        // The first poll after the deadline must not promote it.
+        assert!(!may_promote(
+            &[(1, 2)],
+            &[(1, 2)],
+            &entry,
+            &live,
+            later,
+            later
+        ));
+        assert!(!may_promote(
+            &[(1, 2)],
+            &[(1, 2)],
+            &entry,
+            &live,
+            later,
+            now
+        ));
+    }
+
+    fn in_time() -> (tokio::time::Instant, tokio::time::Instant) {
+        let now = tokio::time::Instant::now();
+        (now, now + std::time::Duration::from_secs(10))
     }
 
     #[test]
     fn candidate_superseded_during_startup_is_not_promoted() {
         let live = Arc::new(());
         let entry = Some(live.clone());
+        let (now, later) = in_time();
         // The producer now wants a different set than the candidate omits.
-        assert!(!may_promote(&[(3, 2)], &[(1, 2), (3, 2)], &entry, &live));
+        assert!(!may_promote(
+            &[(3, 2)],
+            &[(1, 2), (3, 2)],
+            &entry,
+            &live,
+            now,
+            later
+        ));
         // Another source replaced the one this candidate was started for.
-        assert!(!may_promote(&[(1, 2)], &[(1, 2)], &entry, &Arc::new(())));
-        assert!(may_promote(&[(1, 2)], &[(1, 2)], &entry, &live));
+        assert!(!may_promote(
+            &[(1, 2)],
+            &[(1, 2)],
+            &entry,
+            &Arc::new(()),
+            now,
+            later
+        ));
+        assert!(may_promote(&[(1, 2)], &[(1, 2)], &entry, &live, now, later));
     }
 
     fn pixels() -> NativeFrame {
