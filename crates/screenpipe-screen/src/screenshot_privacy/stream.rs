@@ -58,6 +58,9 @@ pub(super) struct Slot {
     pub(super) benchmark: Arc<StreamBenchmark>,
     pub(super) producer: Mutex<Option<Arc<super::macos::Producer>>>,
     pub(super) cancelled: Notify,
+    /// What the producer last asked the native stream to omit. Read when
+    /// choosing a source, never per callback.
+    pub(super) omit: Mutex<OmitRequest>,
 }
 
 impl Slot {
@@ -72,6 +75,7 @@ impl Slot {
             benchmark: Arc::new(StreamBenchmark::default()),
             producer: Mutex::new(None),
             cancelled: Notify::new(),
+            omit: Mutex::new(OmitRequest::default()),
         }
     }
 
@@ -79,6 +83,20 @@ impl Slot {
         self.active.load(Ordering::Acquire)
             && self.screenshot_generation == crate::stream_invalidation::screenshot_generation()
     }
+}
+
+#[derive(Default)]
+pub(super) struct OmitRequest {
+    /// Excluded `(window id, pid)` surfaces to omit, sorted.
+    pub wanted: Vec<(u32, i32)>,
+    /// The live stream omits a surface that is now allowed: replace it now.
+    pub urgent: bool,
+    /// Last time a source with a different omission set was attempted.
+    pub attempted: Option<std::time::Instant>,
+    /// That attempt failed; failures are spaced even when urgent.
+    pub failed: bool,
+    /// A replacement is starting off the frame path. At most one at a time.
+    pub pending: bool,
 }
 
 pub(super) fn slot(id: u32) -> Arc<Slot> {
@@ -390,6 +408,9 @@ pub(super) struct DisplayGeometry {
 
 pub(super) struct NativeStream {
     pub geometry: DisplayGeometry,
+    /// Windows this generation's filter omits, sorted. A filter is never
+    /// updated in place, so every frame of this stream was captured without them.
+    pub omitted: Vec<(u32, i32)>,
     stream: arc::R<sc::Stream>,
     output: arc::R<Receiver>,
     queue: arc::R<dispatch::Queue>,
@@ -426,8 +447,8 @@ pub(super) async fn source(
     slot: &Arc<Slot>,
     filter: &sc::ContentFilter,
     geometry: DisplayGeometry,
+    omitted: Vec<(u32, i32)>,
 ) -> Result<Arc<NativeStream>> {
-    let key = geometry.key;
     ensure!(slot.is_active(), "screenshot stream invalidated");
     // This is called by the scene producer, never by an event consumer. A new
     // native generation captures the whole display for its entire lifetime.
@@ -436,11 +457,66 @@ pub(super) async fn source(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    if let Some(native) = existing.filter(|s| s.geometry == geometry) {
-        Ok(native)
+    if let Some(native) = existing
+        .as_ref()
+        .filter(|s| s.geometry == geometry && s.omitted == omitted)
+    {
+        Ok(native.clone())
     } else {
-        let removed = slot.stream.lock().unwrap_or_else(|e| e.into_inner()).take();
-        drop(removed);
+        // A source that differs only in what it omits keeps running until its
+        // replacement has started, so a failed or stalled omission change
+        // leaves the working source in place.
+        if !existing.is_some_and(|s| s.geometry == geometry) {
+            let removed = slot.stream.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(removed);
+        }
+        let native = start(slot, filter, geometry, omitted).await?;
+        let replaced = {
+            let mut entry = slot.stream.lock().unwrap_or_else(|e| e.into_inner());
+            ensure!(
+                slot.is_active(),
+                "screenshot stream invalidated during start"
+            );
+            entry.replace(native.clone())
+        };
+        drop(replaced);
+        Ok(native)
+    }
+}
+
+/// Install a started replacement only if `replacing` is still the live source.
+/// Otherwise a newer source (or invalidation) won and the candidate is dropped.
+pub(super) fn promote(
+    slot: &Slot,
+    candidate: Arc<NativeStream>,
+    replacing: &Arc<NativeStream>,
+) -> bool {
+    let mut entry = slot.stream.lock().unwrap_or_else(|e| e.into_inner());
+    if !slot.is_active()
+        || !entry
+            .as_ref()
+            .is_some_and(|live| Arc::ptr_eq(live, replacing))
+    {
+        drop(entry);
+        drop(candidate);
+        return false;
+    }
+    let replaced = entry.replace(candidate);
+    drop(entry);
+    drop(replaced);
+    true
+}
+
+/// Create and start a native stream without installing it in the slot.
+pub(super) async fn start(
+    slot: &Arc<Slot>,
+    filter: &sc::ContentFilter,
+    geometry: DisplayGeometry,
+    omitted: Vec<(u32, i32)>,
+) -> Result<Arc<NativeStream>> {
+    let key = geometry.key;
+    ensure!(slot.is_active(), "screenshot stream invalidated");
+    {
         // Visual probes previously owned a second 2fps producer. They read
         // this source while it is active, so retire that legacy handle here.
         // HD owns a separate stream and is unaffected by this API.
@@ -468,6 +544,7 @@ pub(super) async fn source(
         let stream = sc::Stream::with_delegate(filter, &cfg, output.as_ref());
         let native = Arc::new(NativeStream {
             geometry,
+            omitted,
             stream,
             output,
             queue,
@@ -485,14 +562,6 @@ pub(super) async fn source(
         crate::capture_access::start(&native.stream)
             .await
             .map_err(|e| anyhow!("screenshot stream start: {e:?}"))?;
-        {
-            let mut entry = slot.stream.lock().unwrap_or_else(|e| e.into_inner());
-            ensure!(
-                slot.is_active(),
-                "screenshot stream invalidated during start"
-            );
-            *entry = Some(native.clone());
-        }
         tracing::info!(
             monitor_id = slot.id,
             generation = slot.screenshot_generation,
@@ -500,12 +569,21 @@ pub(super) async fn source(
             height = native.geometry.key.height,
             fps = native.geometry.key.fps,
             capture_scope = "display",
+            omitted_windows = native.omitted.len(),
             redaction_stage = "after_capture",
             legacy_preview_active = sck_rs::monitor_frame_seq(slot.id).is_some(),
             "persistent whole-display screenshot stream started"
         );
         Ok(native)
     }
+}
+
+/// The slot's live source, whatever its filter. Never starts one.
+pub(super) fn current(slot: &Slot) -> Option<Arc<NativeStream>> {
+    slot.stream
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Read only a current Streaming session. An absent or retired session
@@ -519,7 +597,9 @@ pub(super) fn active_streaming_source(slot: &Slot) -> Option<Arc<NativeStream>> 
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .filter(|native| {
-            native.geometry.key.fps == frame_rate()
+            // Streaming mode masks its own scene over the full display.
+            native.omitted.is_empty()
+                && native.geometry.key.fps == frame_rate()
                 && native.geometry.capture_max_width == crate::monitor::sck_capture_max_width()
         })
         .cloned()
@@ -562,7 +642,16 @@ pub(super) async fn frame(
             if let Some(error) = &state.error {
                 let error = error.clone();
                 drop(state);
-                suspend(slot);
+                // A not-yet-promoted replacement must not retire the live source.
+                let live = slot
+                    .stream
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|live| Arc::ptr_eq(live, native));
+                if live {
+                    suspend(slot);
+                }
                 return Err(anyhow!("screenshot stream stopped: {error}"));
             }
             if state.revision != previous_revision {

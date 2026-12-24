@@ -1006,6 +1006,291 @@ fn output_rect(
     }
 }
 
+fn needs_occlusion_mask(
+    surfaces: &[Surface],
+    allowed: &[bool],
+    index: usize,
+    display: cidre::cg::Rect,
+    width: u32,
+    height: u32,
+) -> bool {
+    let rect = output_rect(&surfaces[index], display, width, height);
+    surfaces[..index]
+        .iter()
+        .zip(&allowed[..index])
+        .any(|(below, allowed)| {
+            *allowed
+                && !is_backstop(below)
+                && output_rect(below, display, width, height).intersects(rect)
+        })
+}
+
+/// WindowServer's solid per-display fill beneath the desktop picture. It holds
+/// no content, so revealing it where an omitted surface was discloses nothing.
+fn is_backstop(surface: &Surface) -> bool {
+    surface.app == "Window Server" && surface.layer < 0 && surface.title.ends_with("Backstop")
+}
+
+/// Excluded surfaces with no allowed content beneath them, such as the desktop
+/// picture. Masking one erases everything above it, so every allowed window
+/// over it would be recaptured with SCScreenshotManager each frame, and each
+/// such capture leaks memory in replayd. Omitting them from the display stream
+/// instead lets the OS composite the frame without their pixels. Only
+/// desktop-level surfaces qualify: they are stable, so the stream filter rarely
+/// changes, and app windows never move beneath them.
+fn omittable(
+    surfaces: &[Surface],
+    allowed: &[bool],
+    display: cidre::cg::Rect,
+    width: u32,
+    height: u32,
+) -> Vec<usize> {
+    (0..surfaces.len())
+        .filter(|&index| {
+            !allowed[index]
+                && surfaces[index].layer < 0
+                && !needs_occlusion_mask(surfaces, allowed, index, display, width, height)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Allowed and untouched by any mask: the display pixels stand.
+    Keep,
+    /// Excluded, absent from this frame's stream, nothing allowed beneath.
+    Omitted,
+    /// Excluded and present in (or showing allowed content through) the frame.
+    Mask,
+    /// Allowed, above a mask: recapture its pixels over the blackout.
+    Restore,
+    /// Allowed, but this frame's stream omits it (the policy changed since the
+    /// stream started). Black out its rectangle and recapture it there, like a
+    /// mask followed by a restore, until a stream that contains it is live.
+    Reinstate,
+}
+
+/// Bottom-to-top plan for one frame. `omitted` must be the set the frame's own
+/// stream omitted, never a requested one: an older filter's frame still
+/// contains those surfaces and is masked. `coverage` gives, per surface index,
+/// the visible (alpha) bounds of a sampled overlay mask such as the Dock's;
+/// `None` there means fully transparent.
+fn redaction_plan(
+    surfaces: &[Surface],
+    allowed: &[bool],
+    omitted: &[(u32, i32)],
+    coverage: &[(usize, Option<super::scene::Rect>)],
+    display: cidre::cg::Rect,
+    width: u32,
+    height: u32,
+) -> Vec<Step> {
+    let bounds = super::scene::Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    let mut redacted = Vec::<super::scene::Rect>::new();
+    let mut plan = Vec::with_capacity(surfaces.len());
+    for (index, (surface, ok)) in surfaces.iter().zip(allowed).enumerate() {
+        let rect = output_rect(surface, display, width, height);
+        let in_stream = !omitted.contains(&(surface.id, surface.pid));
+        plan.push(if *ok && !in_stream {
+            if let Some(clipped) = rect.intersection(bounds) {
+                redacted.push(clipped);
+            }
+            Step::Reinstate
+        } else if !*ok {
+            // An omitted surface with allowed content beneath it still needs a
+            // mask: the stream would show that occluded content instead.
+            if !in_stream && !needs_occlusion_mask(surfaces, allowed, index, display, width, height)
+            {
+                Step::Omitted
+            } else {
+                // The Dock's display-sized overlay redacts only where it is
+                // visible; restore only windows above that coverage.
+                let visible = coverage
+                    .iter()
+                    .find(|(at, _)| *at == index)
+                    .map_or(Some(rect), |(_, bounds)| *bounds);
+                if let Some(clipped) = visible.and_then(|visible| visible.intersection(bounds)) {
+                    redacted.push(clipped);
+                }
+                Step::Mask
+            }
+        } else if redacted.iter().any(|redaction| redaction.intersects(rect)) {
+            Step::Restore
+        } else {
+            Step::Keep
+        });
+    }
+    plan
+}
+
+// Replacing the stream restarts capture, and every filter change leaks in
+// replayd. Bound attempts so a surface flickering in and out, or a filter that
+// keeps failing, cannot thrash it; meanwhile the masking path covers whatever
+// the live stream did not omit.
+const OMIT_CHANGE_INTERVAL: Duration = Duration::from_secs(5);
+// A background replacement that has not delivered a frame by then is dropped.
+const OMIT_START_DEADLINE: Duration = Duration::from_secs(10);
+
+#[derive(Debug, PartialEq)]
+enum OmitChoice {
+    Keep,
+    Attempt(Vec<(u32, i32)>),
+}
+
+/// Whether to start a replacement with a different omission set. `current` is
+/// what the live stream omits, if one with this geometry exists; without one
+/// the caller starts the unfiltered display, which is not an omission attempt.
+/// One replacement runs at a time. Attempts are spaced by
+/// `OMIT_CHANGE_INTERVAL`, except an urgent one (the stream omits a now-allowed
+/// surface) after a success; failures are always spaced.
+fn choose_omission(
+    current: Option<&[(u32, i32)]>,
+    request: &mut super::stream::OmitRequest,
+    now: Instant,
+) -> OmitChoice {
+    let Some(current) = current else {
+        return OmitChoice::Keep;
+    };
+    if current == request.wanted || request.pending {
+        return OmitChoice::Keep;
+    }
+    let recent = request
+        .attempted
+        .is_some_and(|at| now.saturating_duration_since(at) < OMIT_CHANGE_INTERVAL);
+    if recent && (!request.urgent || request.failed) {
+        return OmitChoice::Keep;
+    }
+    request.attempted = Some(now);
+    request.pending = true;
+    request.urgent = false;
+    OmitChoice::Attempt(request.wanted.clone())
+}
+
+/// Clears `pending` however the background replacement ends.
+struct PendingOmission(Arc<super::stream::Slot>, bool);
+
+impl Drop for PendingOmission {
+    fn drop(&mut self) {
+        let mut request = self.0.omit.lock().unwrap_or_else(|e| e.into_inner());
+        request.pending = false;
+        request.failed = !self.1;
+    }
+}
+
+/// The display source for a non-streaming frame. The frame always uses the
+/// live stream (or, with none, a freshly started unfiltered display), and its
+/// plan masks whatever that stream contains. A change of omitted surfaces
+/// starts off the frame path and is promoted only after its first usable
+/// frame, so a failed, slow or stalled change never delays this frame.
+async fn omitting_source(
+    id: u32,
+    slot: &Arc<super::stream::Slot>,
+    filter: &sc::ContentFilter,
+    geometry: super::stream::DisplayGeometry,
+) -> anyhow::Result<Arc<super::stream::NativeStream>> {
+    let Some(current) = super::stream::current(slot).filter(|c| c.geometry == geometry) else {
+        return super::stream::source(slot, filter, geometry, Vec::new()).await;
+    };
+    let choice = choose_omission(
+        Some(&current.omitted),
+        &mut slot.omit.lock().unwrap_or_else(|e| e.into_inner()),
+        Instant::now(),
+    );
+    if let OmitChoice::Attempt(wanted) = choice {
+        let (slot, replacing) = (slot.clone(), current.clone());
+        let runtime = tokio::runtime::Handle::current();
+        // ScreenCaptureKit objects stay on this worker and its autorelease pool.
+        tokio::task::spawn_blocking(move || {
+            let mut pending = PendingOmission(slot.clone(), false);
+            cidre::objc::ar_pool(|| {
+                runtime.block_on(async {
+                    let replaced = tokio::time::timeout(
+                        OMIT_START_DEADLINE,
+                        replace_omitting(id, &slot, &replacing, wanted),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(anyhow!("replacement exceeded {OMIT_START_DEADLINE:?}"))
+                    });
+                    match replaced {
+                        Ok(promoted) => pending.1 = promoted,
+                        Err(error) => tracing::warn!(%error, screenshot_outcome = "mask_fallback",
+                            "screenshot stream could not change its omitted background surfaces"),
+                    }
+                })
+            })
+        });
+    }
+    Ok(current)
+}
+
+async fn replace_omitting(
+    id: u32,
+    slot: &Arc<super::stream::Slot>,
+    replacing: &Arc<super::stream::NativeStream>,
+    wanted: Vec<(u32, i32)>,
+) -> anyhow::Result<bool> {
+    let content = crate::capture_access::content()
+        .await
+        .map_err(|e| anyhow!("omission window enumeration: {e:?}"))?;
+    let windows: Vec<_> = content
+        .windows()
+        .iter()
+        .filter(|w| {
+            w.owning_app()
+                .is_some_and(|a| wanted.contains(&(w.id(), a.process_id())))
+        })
+        .map(|w| w.retained())
+        .collect();
+    let mut omitted: Vec<_> = windows
+        .iter()
+        .map(|w| (w.id(), w.owning_app().map_or(0, |a| a.process_id())))
+        .collect();
+    omitted.sort_unstable();
+    let (filter, geometry) =
+        display_configuration(id, &content, &ns::Array::from_slice_retained(&windows))?;
+    ensure!(
+        geometry == replacing.geometry,
+        "display geometry changed during omission change"
+    );
+    let candidate = super::stream::start(slot, &filter, geometry, omitted).await?;
+    // Promote only a source that has produced a usable frame.
+    super::stream::frame(slot, &candidate).await?;
+    Ok(super::stream::promote(slot, candidate, replacing))
+}
+
+/// Output-pixel bounds of every visible (alpha > 0) pixel of a sampled layer
+/// placed at `rect`. Reads the retained buffer in place, without copying it.
+fn alpha_bounds(
+    layer: &LayerImage,
+    rect: super::scene::Rect,
+) -> anyhow::Result<Option<super::scene::Rect>> {
+    let mut buffer = layer.pixels.clone();
+    with_bgra(&mut buffer.0, |data, stride, w, h| {
+        let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+        for (y, row) in data.chunks_exact(stride).take(h).enumerate() {
+            for (x, pixel) in row[..w * 4].chunks_exact(4).enumerate() {
+                if pixel[3] > 0 {
+                    left = left.min(x);
+                    top = top.min(y);
+                    right = right.max(x + 1);
+                    bottom = bottom.max(y + 1);
+                }
+            }
+        }
+        (right > left && bottom > top).then(|| super::scene::Rect {
+            x: rect.x + left as i64,
+            y: rect.y + top as i64,
+            width: (right - left) as u32,
+            height: (bottom - top) as u32,
+        })
+    })
+}
+
 #[derive(Clone)]
 struct LayerImage {
     pixels: super::stream::NativeFrame,
@@ -1204,6 +1489,7 @@ impl PreparedFrame {
 fn display_configuration(
     id: u32,
     content: &sc::ShareableContent,
+    omit: &ns::Array<sc::Window>,
 ) -> anyhow::Result<(
     cidre::arc::R<sc::ContentFilter>,
     super::stream::DisplayGeometry,
@@ -1218,7 +1504,9 @@ fn display_configuration(
     // inclusion filter makes macOS replace each selected window's traffic lights
     // with sharing controls. Privacy is applied by the frame's compositor below,
     // before any pixels leave this module for preview, OCR, or persistence.
-    let mut filter = sc::ContentFilter::with_display_excluding_windows(display, &ns::Array::new());
+    // `omit` only drops excluded bottom surfaces whose masking would otherwise
+    // force a per-frame SCScreenshotManager recapture of every window above.
+    let mut filter = sc::ContentFilter::with_display_excluding_windows(display, omit);
     // SCDisplay dimensions are logical points on Retina displays. Preserve the
     // native pixel density before applying the user's explicit resolution cap.
     let scale = filter.point_pixel_scale() as f64;
@@ -1266,8 +1554,8 @@ async fn prepare_streaming(
             let content = crate::capture_access::content()
                 .await
                 .map_err(|e| anyhow!("streaming display setup: {e:?}"))?;
-            let (filter, geometry) = display_configuration(id, &content)?;
-            super::stream::source(slot, &filter, geometry).await?
+            let (filter, geometry) = display_configuration(id, &content, &ns::Array::new())?;
+            super::stream::source(slot, &filter, geometry, Vec::new()).await?
         }
     };
     // The tracker works independently and clips against this source's bounds.
@@ -1294,7 +1582,6 @@ async fn prepare(
     stream_slot: &Arc<super::stream::Slot>,
     producer: &Producer,
 ) -> anyhow::Result<PreparedFrame> {
-    use super::scene::Rect;
     let filters = &policy.filters;
     let sources = policy.sources;
     ensure!(stream_slot.is_active(), "screenshot capture invalidated");
@@ -1307,14 +1594,14 @@ async fn prepare(
     let content = crate::capture_access::content()
         .await
         .map_err(|e| anyhow!("window enumeration: {e:?}"))?;
-    let (filter, geometry) = display_configuration(id, &content)?;
+    let (filter, geometry) = display_configuration(id, &content, &ns::Array::new())?;
     let frame = geometry.bounds;
     let (width, height) = (geometry.key.width, geometry.key.height);
+    let available = content.windows();
     // Start capture before collecting privacy metadata. A failed scene lookup
     // may delay redaction, but cannot prevent the display source from running.
-    let native_source = super::stream::source(stream_slot, &filter, geometry).await?;
+    let native_source = omitting_source(id, stream_slot, &filter, geometry).await?;
     let before = snapshot(frame)?;
-    let available = content.windows();
     let native = |surface: &Surface| {
         available.iter().find(|w| {
             w.id() == surface.id
@@ -1370,45 +1657,75 @@ async fn prepare(
     // Even a fully excluded scene keeps recording. Only its downstream output
     // is black; no raw pixels from that scene enter preview, OCR or storage.
     let base = allowed.iter().any(|ok| *ok).then_some(pixels);
-    let bounds = Rect {
-        x: 0,
-        y: 0,
-        width: width as u32,
-        height: height as u32,
-    };
+    // Ask the next source to omit excluded bottom surfaces. This frame's plan
+    // uses only what its own stream actually omitted.
+    let mut omit: Vec<_> = omittable(&before, &allowed, frame, width as u32, height as u32)
+        .into_iter()
+        .filter(|&index| native(&before[index]).is_some())
+        .map(|index| (before[index].id, before[index].pid))
+        .collect();
+    omit.sort_unstable();
+    // A stream omitting a surface the current policy allows lacks its pixels.
+    // This frame reinstates them (see `Step::Reinstate`); ask for a stream
+    // that contains it as soon as one may start.
+    let omits_allowed = before
+        .iter()
+        .zip(&allowed)
+        .any(|(s, ok)| *ok && native_source.omitted.contains(&(s.id, s.pid)));
+    {
+        let mut request = stream_slot.omit.lock().unwrap_or_else(|e| e.into_inner());
+        request.wanted = omit;
+        request.urgent = omits_allowed;
+    }
+    // The system Dock owns a display-sized transparent overlay. Its rectangle
+    // is not its visible coverage. Use only native alpha as a mask; none of
+    // this excluded surface's RGB enters the output. Sample it before planning
+    // so only windows above its visible pixels are restored.
+    let mut docks = Vec::new();
+    for (index, (surface, ok)) in before.iter().zip(&allowed).enumerate() {
+        let dock = native(surface).filter(|w| {
+            !*ok && surface.layer == 20
+                && w.owning_app()
+                    .is_some_and(|a| a.bundle_id().to_string() == "com.apple.dock")
+        });
+        if let Some(dock) = dock {
+            let rect = output_rect(surface, frame, width as u32, height as u32);
+            let filter = sc::ContentFilter::with_desktop_independent_window(dock);
+            let coverage = sample_window_layer(&filter, rect.width as usize, rect.height as usize)
+                .await
+                .map_err(|error| error.context("Dock alpha coverage sampling"))?;
+            captured_at = captured_at.max(coverage.captured_at);
+            native_timestamp &= coverage.native_timestamp;
+            let visible = alpha_bounds(&coverage, rect)?;
+            docks.push((index, visible, coverage));
+        }
+    }
+    let coverage: Vec<_> = docks
+        .iter()
+        .map(|(at, visible, _)| (*at, *visible))
+        .collect();
+    let plan = redaction_plan(
+        &before,
+        &allowed,
+        &native_source.omitted,
+        &coverage,
+        frame,
+        width as u32,
+        height as u32,
+    );
     let mut operations = Vec::new();
-    let mut redacted = Vec::<Rect>::new();
-    for (surface, ok) in before.iter().zip(&allowed) {
+    for (index, (surface, step)) in before.iter().zip(&plan).enumerate() {
         let rect = output_rect(surface, frame, width as u32, height as u32);
-        if !*ok {
-            // The source contains the full display. Mask every excluded surface,
-            // including bottommost backgrounds with no allowed window beneath.
-            // The system Dock owns a display-sized transparent overlay. Its
-            // rectangle is not its visible coverage. Use only native alpha as
-            // a mask; none of this excluded surface's RGB enters the output.
-            let dock = native(surface).filter(|w| {
-                surface.layer == 20
-                    && w.owning_app()
-                        .is_some_and(|a| a.bundle_id().to_string() == "com.apple.dock")
-            });
-            if let Some(dock) = dock {
-                let filter = sc::ContentFilter::with_desktop_independent_window(dock);
-                let coverage =
-                    sample_window_layer(&filter, rect.width as usize, rect.height as usize)
-                        .await
-                        .map_err(|error| error.context("Dock alpha coverage sampling"))?;
-                captured_at = captured_at.max(coverage.captured_at);
-                native_timestamp &= coverage.native_timestamp;
-                operations.push(Draw::Coverage(rect, coverage));
+        if *step == Step::Mask {
+            if let Some((_, _, coverage)) = docks.iter().find(|(at, _, _)| *at == index) {
+                operations.push(Draw::Coverage(rect, coverage.clone()));
             } else {
                 operations.push(Draw::Black(rect));
             }
-            // Conservatively retain restoration layers overlapping a Dock
-            // mask's bounds. Its precise alpha is read only for a saved frame.
-            if let Some(clipped) = rect.intersection(bounds) {
-                redacted.push(clipped);
+        } else if *step == Step::Restore || *step == Step::Reinstate {
+            if *step == Step::Reinstate {
+                operations.push(Draw::Black(rect));
             }
-        } else if redacted.iter().any(|redaction| redaction.intersects(rect)) {
             // Restore only the affected part of an allowed foreground surface.
             // Capturing its native pixels preserves translucent corners without
             // revealing excluded pixels or repainting unrelated foreground UI.
@@ -1486,6 +1803,28 @@ async fn prepare(
 }
 
 pub(super) fn rgba(buf: &mut cv::ImageBuf) -> anyhow::Result<DynamicImage> {
+    with_bgra(buf, |data, stride, w, h| {
+        let mut image = image::RgbaImage::new(w as u32, h as u32);
+        for (source, target) in data
+            .chunks_exact(stride)
+            .zip(image.as_mut().chunks_exact_mut(w * 4))
+        {
+            for (s, t) in source[..w * 4]
+                .chunks_exact(4)
+                .zip(target.chunks_exact_mut(4))
+            {
+                t.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
+            }
+        }
+        DynamicImage::ImageRgba8(image)
+    })
+}
+
+/// Lend the locked BGRA bytes, row stride, width and height to `read`.
+fn with_bgra<T>(
+    buf: &mut cv::ImageBuf,
+    read: impl FnOnce(&[u8], usize, usize, usize) -> T,
+) -> anyhow::Result<T> {
     let (w, h) = (buf.width(), buf.height());
     ensure!(
         w > 0 && h > 0 && w <= 16384 && h <= 16384,
@@ -1512,19 +1851,7 @@ pub(super) fn rgba(buf: &mut cv::ImageBuf) -> anyhow::Result<DynamicImage> {
             "invalid screenshot storage"
         );
         let data = unsafe { std::slice::from_raw_parts(ptr, len) };
-        let mut image = image::RgbaImage::new(w as u32, h as u32);
-        for (source, target) in data
-            .chunks_exact(stride)
-            .zip(image.as_mut().chunks_exact_mut(w * 4))
-        {
-            for (s, t) in source[..w * 4]
-                .chunks_exact(4)
-                .zip(target.chunks_exact_mut(4))
-            {
-                t.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
-            }
-        }
-        Ok(DynamicImage::ImageRgba8(image))
+        Ok(read(data, stride, w, h))
     })();
     unsafe { buf.unlock_lock_base_addr(flags) };
     result
@@ -1817,6 +2144,298 @@ mod tests {
                 break;
             }
         }
+    }
+
+    const DISPLAY: cidre::cg::Rect = cidre::cg::Rect {
+        origin: cidre::cg::Point { x: 0.0, y: 0.0 },
+        size: cidre::cg::Size {
+            width: 1600.0,
+            height: 1000.0,
+        },
+    };
+
+    fn at(mut surface: Surface, id: u32, x: f64, width: f64, layer: i64) -> Surface {
+        surface.id = id;
+        surface.x = x;
+        surface.width = width;
+        surface.height = 1000.0;
+        surface.layer = layer;
+        surface
+    }
+
+    fn plan_for(surfaces: &[Surface], allowed: &[bool], omitted: &[(u32, i32)]) -> Vec<Step> {
+        redaction_plan(surfaces, allowed, omitted, &[], DISPLAY, 1600, 1000)
+    }
+
+    fn omitted_ids(surfaces: &[Surface], allowed: &[bool]) -> Vec<(u32, i32)> {
+        omittable(surfaces, allowed, DISPLAY, 1600, 1000)
+            .into_iter()
+            .map(|index| (surfaces[index].id, surfaces[index].pid))
+            .collect()
+    }
+
+    #[test]
+    fn omitted_desktop_surfaces_need_no_layer_captures_for_windows_above() {
+        // The shipped ignore list matches the desktop picture and the Dock's
+        // display-sized desktop surface at the bottom of the stack.
+        let filters = WindowFilters::new(&["Wallpaper".into(), "Dock".into()], &[], &[]);
+        let surfaces = vec![
+            at(surface("Wallpaper", ""), 1, 0.0, 1600.0, -2147483625),
+            at(surface("Dock", "Wallpaper-"), 2, 0.0, 1600.0, -2147483624),
+            at(surface("Finder", ""), 3, 0.0, 1600.0, -2147483603),
+            at(surface("TextEdit", "Notes"), 4, 100.0, 700.0, 0),
+            at(surface("Safari", "Docs"), 5, 600.0, 900.0, 0),
+            at(surface("Window Server", "Menubar"), 6, 0.0, 1600.0, 24),
+        ];
+        let allowed: Vec<_> = surfaces
+            .iter()
+            .map(|s| window_allowed(&filters, None, &s.app, &s.title, s.pid))
+            .collect();
+        assert_eq!(allowed, [false, false, true, true, true, true]);
+        let omitted = omitted_ids(&surfaces, &allowed);
+        assert_eq!(omitted, [(1, 123), (2, 123)]);
+
+        let plan = plan_for(&surfaces, &allowed, &omitted);
+        assert_eq!(plan[..2], [Step::Omitted, Step::Omitted]);
+        assert!(plan[2..].iter().all(|step| *step == Step::Keep));
+
+        // A frame from an older stream that still contains them is masked,
+        // with every window above restored, exactly as before omission.
+        let stale = plan_for(&surfaces, &allowed, &[]);
+        assert_eq!(stale[..2], [Step::Mask, Step::Mask]);
+        assert!(stale[2..].iter().all(|step| *step == Step::Restore));
+        // A recreated wallpaper (new window id) is not covered by the old filter.
+        let mut recreated = surfaces.clone();
+        recreated[0].id = 7;
+        let plan = plan_for(&recreated, &allowed, &omitted);
+        assert_eq!(plan[..2], [Step::Mask, Step::Omitted]);
+        assert!(plan[2..].iter().all(|step| *step == Step::Restore));
+        assert_eq!(omitted_ids(&recreated, &allowed), [(7, 123), (2, 123)]);
+    }
+
+    #[test]
+    fn excluded_window_over_allowed_content_is_masked_and_restored() {
+        let surfaces = vec![
+            at(surface("Wallpaper", ""), 1, 0.0, 1600.0, -2147483625),
+            at(surface("TextEdit", "Public"), 2, 0.0, 800.0, 0),
+            at(surface("Vault", "Private"), 3, 400.0, 800.0, 0),
+            at(surface("Safari", "Docs"), 4, 1000.0, 400.0, 0),
+            at(surface("Notes", "Far"), 5, 1300.0, 300.0, 0),
+        ];
+        let allowed = [false, true, false, true, true];
+        assert_eq!(omitted_ids(&surfaces, &allowed), [(1, 123)]);
+        // Even if a stale request listed it, allowed content beneath forces a mask.
+        let plan = plan_for(&surfaces, &allowed, &[(1, 123), (3, 123)]);
+        assert_eq!(
+            plan,
+            [
+                Step::Omitted,
+                Step::Keep,
+                Step::Mask,
+                Step::Restore,
+                Step::Keep
+            ]
+        );
+    }
+
+    #[test]
+    fn excluded_surface_partly_over_allowed_content_is_masked() {
+        let surfaces = vec![
+            at(surface("TextEdit", "Public"), 1, 0.0, 800.0, -2147483625),
+            at(surface("Dock", "Wallpaper-"), 2, 0.0, 1600.0, -2147483624),
+        ];
+        let allowed = [true, false];
+        assert!(omitted_ids(&surfaces, &allowed).is_empty());
+        assert_eq!(
+            plan_for(&surfaces, &allowed, &[(2, 123)]),
+            [Step::Keep, Step::Mask]
+        );
+    }
+
+    #[test]
+    fn fractional_neighbours_sharing_an_output_pixel_are_masked() {
+        // Logically adjacent at x=799.5, but both cover output pixel 799.
+        let public = at(surface("TextEdit", "Public"), 1, 799.5, 100.0, -2147483625);
+        let private = at(surface("Dock", "Wallpaper-"), 2, 0.0, 799.5, -2147483624);
+        assert_eq!(private.x + private.width, public.x);
+        let touching = [public.clone(), private.clone()];
+        assert!(omitted_ids(&touching, &[true, false]).is_empty());
+        assert_eq!(
+            plan_for(&touching, &[true, false], &[(2, 123)]),
+            [Step::Keep, Step::Mask]
+        );
+        let apart = [at(public, 1, 800.5, 100.0, -2147483625), private];
+        assert_eq!(omitted_ids(&apart, &[true, false]), [(2, 123)]);
+    }
+
+    #[test]
+    fn display_backstop_beneath_the_wallpaper_does_not_block_omission() {
+        let filters = WindowFilters::new(&["Wallpaper".into(), "Dock".into()], &[], &[]);
+        let surfaces = vec![
+            at(
+                surface("Window Server", "Display 1 Backstop"),
+                1,
+                0.0,
+                1600.0,
+                -2147483626,
+            ),
+            at(
+                surface("Wallpaper", "Offscreen Wallpaper Window"),
+                2,
+                0.0,
+                1600.0,
+                -2147483625,
+            ),
+            at(surface("Dock", "Wallpaper-"), 3, 0.0, 1600.0, -2147483624),
+            at(surface("Finder", ""), 4, 0.0, 1600.0, -2147483603),
+            at(
+                surface("Window Server", "underbelly"),
+                5,
+                0.0,
+                1600.0,
+                -2147483602,
+            ),
+            at(surface("T3 Code", "T3 Code"), 6, 0.0, 1600.0, 0),
+            at(surface("Window Server", "Menubar"), 7, 0.0, 1600.0, 24),
+            at(surface("Control Center", "Clock"), 8, 1400.0, 100.0, 25),
+        ];
+        let allowed: Vec<_> = surfaces
+            .iter()
+            .map(|s| window_allowed(&filters, None, &s.app, &s.title, s.pid))
+            .collect();
+        assert_eq!(allowed, [true, false, false, true, true, true, true, true]);
+        let omitted = omitted_ids(&surfaces, &allowed);
+        assert_eq!(omitted, [(2, 123), (3, 123)]);
+        let plan = plan_for(&surfaces, &allowed, &omitted);
+        assert!(!plan.contains(&Step::Mask) && !plan.contains(&Step::Restore));
+        // Real content beneath still forces masking.
+        let mut covered = surfaces.clone();
+        covered[0].app = "Finder".into();
+        assert!(omitted_ids(&covered, &allowed).is_empty());
+    }
+
+    #[test]
+    fn dock_overlay_restores_only_windows_above_its_visible_pixels() {
+        let surfaces = vec![
+            at(surface("TextEdit", "Public"), 1, 0.0, 1600.0, 0),
+            at(surface("Dock", "Dock"), 2, 0.0, 1600.0, 20),
+            Surface {
+                height: 33.0,
+                ..at(surface("Window Server", "Menubar"), 3, 0.0, 1600.0, 24)
+            },
+            Surface {
+                y: 940.0,
+                height: 40.0,
+                ..at(surface("Notes", "Popover"), 4, 700.0, 200.0, 101)
+            },
+        ];
+        let allowed = [true, false, true, true];
+        let visible = super::super::scene::Rect {
+            x: 400,
+            y: 920,
+            width: 800,
+            height: 80,
+        };
+        let plan = |coverage: &[(usize, Option<super::super::scene::Rect>)]| {
+            redaction_plan(&surfaces, &allowed, &[], coverage, DISPLAY, 1600, 1000)
+        };
+        assert_eq!(
+            plan(&[(1, Some(visible))]),
+            [Step::Keep, Step::Mask, Step::Keep, Step::Restore]
+        );
+        // A hidden Dock restores nothing; without sampled coverage, its rect.
+        assert_eq!(
+            plan(&[(1, None)]),
+            [Step::Keep, Step::Mask, Step::Keep, Step::Keep]
+        );
+        assert_eq!(
+            plan(&[]),
+            [Step::Keep, Step::Mask, Step::Restore, Step::Restore]
+        );
+    }
+
+    #[test]
+    fn first_omission_after_start_is_immediate_and_later_changes_are_spaced() {
+        use super::super::stream::OmitRequest;
+        let start = Instant::now();
+        let desktop = vec![(1, 2), (3, 2)];
+        let mut request = OmitRequest::default();
+        // No live stream: the caller starts the unfiltered display. That is
+        // not an omission attempt and starts no backoff.
+        assert_eq!(choose_omission(None, &mut request, start), OmitChoice::Keep);
+        assert!(request.attempted.is_none());
+        // The first frame asks for the desktop surfaces: attempt at once.
+        request.wanted = desktop.clone();
+        assert_eq!(
+            choose_omission(Some(&[]), &mut request, start),
+            OmitChoice::Attempt(desktop.clone())
+        );
+        // One replacement at a time; frames keep the live stream meanwhile.
+        assert_eq!(
+            choose_omission(Some(&[]), &mut request, start),
+            OmitChoice::Keep
+        );
+        // It failed: no retry every frame, even if urgent.
+        request.pending = false;
+        request.failed = true;
+        request.urgent = true;
+        for ms in [0, 500, 4_999] {
+            let now = start + Duration::from_millis(ms);
+            assert_eq!(
+                choose_omission(Some(&[]), &mut request, now),
+                OmitChoice::Keep
+            );
+        }
+        let later = start + OMIT_CHANGE_INTERVAL;
+        assert_eq!(
+            choose_omission(Some(&[]), &mut request, later),
+            OmitChoice::Attempt(desktop.clone())
+        );
+        // It succeeded: an unchanged set needs nothing.
+        request.pending = false;
+        request.failed = false;
+        assert_eq!(
+            choose_omission(Some(&desktop), &mut request, later),
+            OmitChoice::Keep
+        );
+        // Ordinary churn (a recreated wallpaper id) waits for the interval...
+        request.wanted = vec![(3, 2), (7, 2)];
+        let soon = later + Duration::from_millis(1);
+        assert_eq!(
+            choose_omission(Some(&desktop), &mut request, soon),
+            OmitChoice::Keep
+        );
+        // ...but a stream omitting a now-allowed surface is replaced at once.
+        request.urgent = true;
+        assert_eq!(
+            choose_omission(Some(&desktop), &mut request, soon),
+            OmitChoice::Attempt(vec![(3, 2), (7, 2)])
+        );
+        assert!(!request.urgent);
+    }
+
+    #[test]
+    fn omitted_surface_that_becomes_allowed_is_reinstated_not_dropped() {
+        // The policy now allows the wallpaper the live stream still omits.
+        let surfaces = vec![
+            at(
+                surface("Window Server", "Display 1 Backstop"),
+                1,
+                0.0,
+                1600.0,
+                -2147483626,
+            ),
+            at(surface("Wallpaper", ""), 2, 0.0, 1600.0, -2147483625),
+            at(surface("Dock", "Wallpaper-"), 3, 0.0, 1600.0, -2147483624),
+            at(surface("TextEdit", "Notes"), 4, 100.0, 700.0, 0),
+        ];
+        let allowed = [true, true, false, true];
+        let omitted = [(2, 123), (3, 123)];
+        assert_eq!(omitted_ids(&surfaces, &allowed), Vec::<(u32, i32)>::new());
+        assert_eq!(
+            plan_for(&surfaces, &allowed, &omitted),
+            [Step::Keep, Step::Reinstate, Step::Mask, Step::Restore]
+        );
     }
 
     #[test]
